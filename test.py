@@ -112,6 +112,11 @@ def check(name, version):
         for rel in ['lt', 'le', 'gt', 'ge', 'eq', 'ne']:
             assert f' constant {rel} branch' in listing, rel
             assert re.search(rf'; [0-9A-F]{{4}} {rel} branch', listing), rel
+    if name == 'LOOPS':
+        listing = (fast/'FAST.MAC').read_text()
+        assert listing.count('loop head') == 2 and listing.count('\nW') == 3, listing.count('\nW')
+    if name == 'CASES':
+        assert (fast/'FAST.MAC').read_text().count('case table') == 4
     if name == 'MULK':
         listing = (fast/'FAST.MAC').read_text()
         assert listing.count('multiply by') >= 20 and 'constant multiplier' in listing
@@ -271,7 +276,108 @@ begin
     end
 end.
 ''')
-            for name in ['ARITH', 'BOUND', 'RELOPS', 'MULK', 'SIEVE', 'TTT', 'E', 'MMI', 'MM', 'FLOAT']:
+            # CASE chains with gaps, negative and distant labels, label
+            # lists, ranges, a char selector and no ELSE, probed inside,
+            # between and outside the labels.
+            Path('CASES.PAS').write_text('''program Cases;
+var v: array[0..11] of integer;
+    i,n,s: integer;
+    c: char;
+
+function f(x: integer): integer;
+begin
+    case x of
+        0: f := 10; 1: f := 11; 2: f := 12; 3: f := 13; 5: f := 15; 7: f := 17;
+    else f := 99 end
+end;
+
+function g(x: integer): integer;
+var r: integer;
+begin
+    r := -1;
+    case x of
+        1: r := 1; 2: r := 4; 3: r := 9; 4: r := 16; 6: r := 36; 9: r := 81;
+    end;
+    g := r
+end;
+
+function h(x: integer): integer;
+begin
+    case x of
+        0,2: h := 1; 3..5: h := 2; 6: h := 3; 7: h := 4; 8: h := 5; 10: h := 6;
+    else h := 0 end
+end;
+
+function k(x: integer): integer;
+begin
+    case x of
+        -2: k := 1; -1: k := 2; 0: k := 3; 1: k := 4; 2: k := 6; 300: k := 5;
+    else k := 0 end
+end;
+
+function m(x: integer): integer;
+begin
+    c := chr(x and 127);
+    case c of
+        'a': m := 1; 'b': m := 2; 'c': m := 3; 'd': m := 4; 'e': m := 5;
+    else m := 0 end
+end;
+
+begin
+    v[0] := -32767-1; v[1] := 32767; v[2] := 256; v[3] := 257; v[4] := 263;
+    v[5] := -256; v[6] := 65; v[7] := 64; v[8] := 128; v[9] := 300; v[10] := 299;
+    v[11] := -1;
+    s := 0;
+    for i := -5 to 110 do begin
+        n := f(i)+3*g(i)+5*h(i)+7*k(i)+11*m(i);
+        s := s + n;
+        write(n, ' ')
+    end;
+    for i := 0 to 11 do begin
+        n := v[i];
+        n := f(n)+3*g(n)+5*h(n)+7*k(n)+11*m(n);
+        write(n, ' ')
+    end;
+    writeln(s)
+end.
+''')
+            # Counted loops whose heads reload the counter, as an original
+            # line before a peephole and inside an indexed zero branch, with
+            # bounds near 0FFh and negative counters.
+            Path('LOOPS.PAS').write_text('''program Loops;
+var i,s,t: integer;
+    a: array[0..20] of integer;
+begin
+    s := 0;
+    i := 0;
+    repeat
+        s := i + s;
+        i := i + 1
+    until i > 100;
+    writeln(i, ' ', s);
+    for i := 0 to 20 do a[i] := i and 3;
+    t := 0;
+    i := 0;
+    repeat
+        if a[i] = 0 then t := t + i;
+        i := i + 1
+    until i > 20;
+    writeln(i, ' ', t);
+    i := 250;
+    repeat
+        s := s - i;
+        i := i + 1
+    until i > 254;
+    writeln(i, ' ', s);
+    i := -3;
+    repeat
+        t := i + t;
+        i := i + 1
+    until i > 2;
+    writeln(i, ' ', t)
+end.
+''')
+            for name in ['ARITH', 'BOUND', 'RELOPS', 'MULK', 'CASES', 'LOOPS', 'SIEVE', 'TTT', 'E', 'MMI', 'MM', 'FLOAT']:
                 check(name, version)
         fixture('FWD', '220030 ed4b0030 c9', '220030 444d0000 c9', '-O2')
         fixture('BACK', '220030 2a0030 23 220030 18f7 c9',

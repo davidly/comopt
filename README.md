@@ -222,28 +222,35 @@ specific runtime loops or application calls to appended Z80 routines.
   An IF or WHILE on an integer comparison branches on the flags instead,
   without forming the Boolean. A comparison with a constant runs in the
   original bytes, with both sign bits flipped so that an unsigned
-  subtraction gives the signed result.
+  subtraction gives the signed result. Equality with zero tests H OR L.
+* A CASE statement with five or more labels spanning fewer than 64 values
+  jumps through a table instead of testing each label in turn. Other
+  selectors rejoin the original chain with its registers and flags.
+* IF Odd(x) rotates the low bit into the carry instead of calling the
+  runtime. Adding or subtracting 1 or 2 becomes INC HL or DEC HL.
 * Constant word subscripts fold into direct loads before equality tests.
   Indexed zero tests use subtraction with borrow to form the Boolean, or
   branch on the element itself in an IF or WHILE.
 * Increment-and-compare loops use an 8-bit comparison when the incremented
-  counter is nonnegative and strictly below a byte-sized bound. The full
-  signed comparison handles all other cases.
+  counter is nonnegative and at most a bound below 0FFh. The full signed
+  comparison handles all other cases. When the loop head reloads the
+  counter, the loop jumps past that load.
 * An array base pushed around index arithmetic that uses DE is kept in BC.
-* Fixed-size recursive frame copies of 8 64 bytes use an unrolled sequence
+* Fixed-size recursive frame copies of 8 to 64 bytes use an unrolled sequence
   of LDI instructions, retaining the runtime's heap check and error path.
 
-The branch, constant multiplication and array base rewrites leave
-different values in registers than the original: no Boolean in HL, or
-changed BC, DE, A or flags. They apply only where a liveness scan of the
+The branch, CASE, Odd, increment, loop, constant multiplication and array
+base rewrites leave different values in registers than the original: no
+Boolean in HL, or changed BC, DE, A or flags. They apply only where a liveness scan of the
 original listing shows that every path overwrites those registers before
 reading them. The scan follows jumps, and calls into the runtime with a
 return stack. It tracks register values saved on the stack, and the
 return address that a procedure pops to reach its arguments. Multiply,
 DIV, MOD and the comparison helpers have fixed summaries. A procedure's
 RET continues after every CALL of that procedure, since Turbo enters
-procedures only by CALL. Any instruction it does not model counts as a
-read.
+procedures only by CALL. EXX swaps the tracked registers with the other
+bank, as on the exit through the runtime's frame restore. Any
+instruction it does not model counts as a read.
 
 In Turbo images, a 16-bit constant that points inside a decoded
 instruction no longer becomes a label. Such a label split the instruction
@@ -260,9 +267,9 @@ span all three compiler versions. The size column shows file growth.
 
 | Program | Cycles saved | Extra bytes |
 |---|---:|---:|
-| SIEVE | 29.8% | 23 |
-| TTT | 33.1–33.3% | 488–504 |
-| E | 64.0–65.8% | 369–416 |
+| SIEVE | 30.0% | 23 |
+| TTT | 38.9–39.3% | 530–546 |
+| E | 65.0–66.8% | 369–416 |
 | MMI | 24.2–24.3% | 381–451 |
 | MM | 20.7% | 245 |
 | FLOAT | 12.6–12.9% | 245 |
@@ -290,7 +297,9 @@ and on 400 signed operand pairs for each compiler. BOUND checks negative
 counters, the 255/256 boundary and array comparisons. RELOPS branches on
 every relation between those operands and against constants at the
 signed limits. MULK multiplies them by constants on either side,
-including zero, negative factors, 7FFFh and 8000h. It compares the
+including zero, negative factors, 7FFFh and 8000h. CASES probes CASE
+statements with gaps, negative and distant labels, label lists, ranges
+and no ELSE. LOOPS covers counted loops that reload their counter. The suite compares the
 original listing's linked bytes, runtime bytes in default mode, output
 (excluding TTT's elapsed time), and emulated Z80 cycles. Fixtures also
 cover branch targets, overlapping instructions, data, indexing, stack

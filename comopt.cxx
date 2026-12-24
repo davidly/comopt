@@ -1076,7 +1076,11 @@ struct RuntimePass {
                 // Left operand in HL, constant K on the right.
                 int K = stoi(load.substr(6,5),nullptr,16);
                 Lines body;
-                if (eq) {
+                if (eq && K == 0)
+                    // Jump over the padding.
+                    body = {"ld a,l","or h",string(rel == "eq" ? "jp nz," : "jp z,")+fail,
+                            "jp "+wordVal(yes)};
+                else if (eq) {
                     string lo = "cp "+byteVal(K & 255), hi = "cp "+byteVal(K >> 8);
                     if (rel == "eq")
                         body = {"ld a,l",lo,"jp nz,"+fail,"ld a,h",hi,"jp nz,"+fail};
@@ -1098,11 +1102,11 @@ struct RuntimePass {
                                 string(less ? "jp nc," : "jp c,")+fail};
                     }
                 }
-                // Pad to the original 13 bytes. Only LD A,r, LD H,A and NOP
-                // are one byte; jumps are three and the rest two.
+                // Pad to the original 13 bytes. Only LD A,r, LD H,A, OR H and
+                // NOP are one byte; jumps are three and the rest two.
                 int bytes = 0;
                 for (const string &s : body)
-                    bytes += s.rfind("ld a,",0) == 0 || s == "ld h,a" ? 1 :
+                    bytes += s.rfind("ld a,",0) == 0 || s == "ld h,a" || s == "or h" ? 1 :
                              s.rfind("jp",0) == 0 ? 3 : 2;
                 body.insert(body.end(),13-bytes,"nop");
                 patch(start,6,"constant "+rel+" branch",body);
@@ -1130,6 +1134,124 @@ struct RuntimePass {
             if (rel == "le") emit({"jp z,"+t,"jp c,"+t,"jp "+fail});
             if (rel == "gt") emit({"jp z,"+fail,"jp c,"+fail,"jp "+t});
             emit({opp+":","rla","jp c,"+(less ? t : fail),"jp "+(less ? fail : t)});
+        }
+    }
+
+    // A CASE statement tests its selector in HL against each label in turn:
+    // LD DE,K / OR A / SBC HL,DE / JP NZ,next (or JP Z,body for one of
+    // several labels), with ADD HL,DE restoring HL at each later test. Up
+    // to 64 consecutive values jump through a table. Any other selector
+    // rejoins the chain at its first unconverted test, or at the code after
+    // it, with the same HL, DE and flags as the original chain leaves.
+    void caseTables() {
+        set<int> done;
+        for (auto it = at.lower_bound(v.entry); it != at.end(); ++it) {
+            int pc = it->first;
+            if (done.count(pc)) continue;
+            struct Arm { int k, body; };
+            vector<Arm> arms;
+            int lo = 0, hi = 0, unit = pc, rest = -1, prev = 0;
+            bool first = true;
+            for (;;) {
+                int test = first ? unit : unit+1;
+                string load = op(test), jump = op(test+6);
+                bool nz = jump.rfind("jp nz,L",0) == 0, z = jump.rfind("jp z,L",0) == 0;
+                Lines ops = {load,"or a","sbc hl,de",jump};
+                if (!first) ops.insert(ops.begin(),"add hl,de");
+                if (load.rfind("ld de,0",0) != 0 || (!nz && !z) ||
+                    !block(unit,first ? 9 : 10,ops)) {
+                    rest = first ? -1 : unit;
+                    break;
+                }
+                int k = stoi(load.substr(6,5),nullptr,16);
+                k = k >= 0x8000 ? k-0x10000 : k;
+                int l = arms.empty() ? k : min(lo,k), h = arms.empty() ? k : max(hi,k);
+                if (h-l >= 64) {
+                    rest = unit;
+                    break;
+                }
+                lo = l;
+                hi = h;
+                int target = this->target(jump.substr(z ? 5 : 6)), after = test+9;
+                arms.push_back({k, z ? target : after});
+                prev = k;
+                done.insert(unit);
+                done.insert(test);
+                first = false;
+                unit = z ? after : target;
+                if (target < 0) break;
+            }
+            if (arms.size() < 5 || rest < 0) continue;
+            const int all = RA|RF|RD|RE|RH|RL;
+            bool ok = dead(rest,RA);
+            set<int> bodies;
+            for (const Arm &a : arms) bodies.insert(a.body);
+            for (int b : bodies) ok = ok && dead(b,all);
+            if (!ok) continue;
+            map<int,int> table;
+            for (const Arm &a : arms) table.emplace(a.k-lo,a.body);
+            string name = "K"+hex4(pc), miss = "J"+hex4(pc), data = "T"+hex4(pc);
+            patch(pc,4,"case table",{"jp "+name,"nop","nop","nop","nop","nop","nop"});
+            emit({name+":"});
+            if (lo) emit({"ld de,"+wordVal(-lo & 0xffff),"add hl,de"});
+            emit({"ld a,h","or a","jp nz,"+miss,"ld a,l","cp "+byteVal(hi-lo+1),"jp nc,"+miss,
+                  "add a,a","ld e,a","ld d,000h","ld hl,"+data,"add hl,de","ld e,(hl)",
+                  "inc hl","ld d,(hl)","ex de,hl","jp (hl)",miss+":"});
+            if (lo) emit({"ld de,"+wordVal(lo & 0xffff),"add hl,de"});
+            // The original test of the last converted label, entered with
+            // HL = selector, leaves exactly the chain's registers and flags.
+            emit({"ld de,"+wordVal(prev & 0xffff),"or a","sbc hl,de","jp "+wordVal(rest),data+":"});
+            for (int i = 0; i <= hi-lo; ++i)
+                emit({"dw "+(table.count(i) ? wordVal(table[i]) : miss)});
+        }
+    }
+
+    // x+1, x+2, x-1 and x-2 through the stack become INC or DEC HL when DE
+    // and the flags are dead. A JR skips the rest of the original bytes.
+    void smallAdds() {
+        for (auto it = at.lower_bound(v.entry); it != at.end(); ++it) {
+            int pc = it->first;
+            string load = op(pc+1);
+            if (op(pc) != "push hl" || (load != "ld hl,00001h" && load != "ld hl,00002h")) continue;
+            int n = load == "ld hl,00001h" ? 1 : 2, bytes;
+            Lines ops = {"push hl",load,"pop de"};
+            string step;
+            if (matches(pc,{"push hl",load,"pop de","add hl,de"})) {
+                ops.push_back("add hl,de");
+                bytes = 6;
+                step = "inc hl";
+            } else if (matches(pc,{"push hl",load,"pop de","ex de,hl","or a","sbc hl,de"})) {
+                ops.insert(ops.end(),{"ex de,hl","or a","sbc hl,de"});
+                bytes = 9;
+                step = "dec hl";
+            } else continue;
+            if (!block(pc,bytes,ops) || !dead(pc+bytes,RD|RE|RF)) continue;
+            Lines body(n,step);
+            int left = bytes-n-2;
+            body.push_back("jr $+"+to_string(left+2));
+            body.insert(body.end(),left,"nop");
+            patch(pc,ops.size(),step+" "+to_string(n),body);
+        }
+    }
+
+    // IF Odd(x): the runtime's Odd forms the Boolean from L. Test the low
+    // bit with RRA instead of calling it, in the same eight bytes.
+    void oddBranches() {
+        string odd;
+        for (auto it = at.begin(); it != at.end() && it->first < v.entry; ++it)
+            if (matches(it->first,{"ld a,l","and 001h","ld l,a","ld h,000h","ret"})) {
+                odd = label(it->first);
+                break;
+            }
+        if (odd.empty()) return;
+        const int live = RA|RF|RH|RL;
+        for (auto it = at.lower_bound(v.entry); it != at.end(); ++it) {
+            int pc = it->first;
+            string jump = op(pc+5);
+            if (op(pc) != "call "+odd || jump.rfind("jp z,L",0) != 0 ||
+                !block(pc,8,{"call "+odd,"bit 0,l",jump}) ||
+                !dead(target(jump.substr(5)),live) || !dead(pc+8,live)) continue;
+            patch(pc,3,"odd branch",{"ld a,l","rra","jp nc,"+jump.substr(5),"jp "+wordVal(pc+8)});
         }
     }
 
@@ -1186,8 +1308,9 @@ struct RuntimePass {
         bool stashed = false; // the return address is in a register:
         int stashReg = 0;     // that pair's mask, or -1 for IX or IY
         vector<int> slots;    // pushes during the walk: 1 high, 2 low tracked
+        int alt = 0;          // registers tracked in the other EXX bank
         bool tracked() const {
-            return any_of(slots.begin(),slots.end(),[](int t) { return t != 0; });
+            return alt || any_of(slots.begin(),slots.end(),[](int t) { return t != 0; });
         }
     };
     mutable map<pair<set<int>,int>,int> returnMemo;  // 0 live, 1 dead, 2 in progress
@@ -1345,8 +1468,12 @@ struct RuntimePass {
                 pc = fourth->first;
                 continue;
             } else if (s == "exx") {
-                // Only A and F stay in the same bank.
-                if ((mask & ~(RA|RF)) || w.stashReg > 0) return false;
+                // Swap the tracked BC, DE and HL with the other bank. A and
+                // F stay. The runtime exits through a second EXX.
+                if (w.stashReg > 0) return false;
+                int other = mask & ~(RA|RF);
+                mask = (mask & (RA|RF)) | w.alt;
+                w.alt = other;
             } else if (s == "ldir" || s == "lddr" || s == "ldi" || s == "ldd") {
                 read = write = RB|RC|RD|RE|RH|RL;
             } else if (s == "rla" || s == "rra" || s == "ccf") {
@@ -1518,21 +1645,50 @@ struct RuntimePass {
                      "push hl",limit,"pop de","call XC41","bit 0,l",branch};
         if (!block(pc,28,ops)) return;
         // XC41 was emitted only for a verified signed greater-than helper.
-        // If both high bytes are zero and counter < bound, CP produces
-        // exactly its A and carry. Recreate the Boolean and final BIT.
-        // Equality, negative values and larger counters take the full path.
+        // The loop repeats while counter <= bound. If the high byte is zero
+        // and the low byte is below bound+1, the Boolean is false; recreate
+        // it and the final BIT. A bound of 0FFh compares with 0FFh, so its
+        // equality, negative values and larger counters take the full path.
         string slow = "U"+hex4(pc);
-        string cmp = "cp "+byteVal(stoi(limit.substr(6,5),nullptr,16));
-        if (dead(target(branch.substr(5)),RD|RE|RH|RL|RF))
+        int K = stoi(limit.substr(6,5),nullptr,16);
+        string cmp = "cp "+byteVal(K < 255 ? K+1 : K);
+        if (dead(target(branch.substr(5)),RD|RE|RH|RL|RF)) {
             // The loop head overwrites the Boolean, DE and the flags.
             patch(pc,ops.size(),"increment and compare",{load,"inc hl",store,"ld a,h","or a",
                   "jp nz,"+slow,"ld a,l",cmp,"jp c,"+branch.substr(5),"jp "+slow,
                   "nop","nop","nop","nop","nop","nop","nop"});
-        else
+            loops.push_back({pc,target(branch.substr(5)),load});
+        } else
             patch(pc,ops.size(),"increment and compare",{load,"inc hl",store,"ld a,h","or a",
                   "jp nz,"+slow,"ld a,l",cmp,"jp nc,"+slow,"ld l,h","ld de,"+limit.substr(6),
                   "bit 0,l","jp "+branch.substr(5),"nop"});
         emit({slow+":","ex de,hl",limit,"call XC41","bit 0,l",branch,"jp "+wordVal(pc+28)});
+    }
+
+    // A fast loop tail leaves the stored counter in HL. When the loop head
+    // reloads that counter, jump past the load. The label goes after the
+    // load, whether it is the original line or the first line of a patch.
+    struct Loop { int tail, head; string load; };
+    vector<Loop> loops;
+    void skipReloads() {
+        for (const Loop &l : loops) {
+            string &head = src[at.at(l.head)];
+            string name = "W"+hex4(l.head), mark = "\r\n"+name+":";
+            if (head.find(mark) == string::npos) {
+                // A patch is a comment line, which later passes leave alone.
+                if (head == "\t"+l.load+"\t;"+hex4(l.head))
+                    patch(l.head,1,"loop head",{l.load,name+":"});
+                else if (head.rfind("; "+hex4(l.head)+" ",0) == 0) {
+                    size_t first = head.find("\r\n"), end = head.find("\r\n",first+2);
+                    if (first == string::npos || end == string::npos ||
+                        head.substr(first+2,end-first-2) != "\t"+l.load) continue;
+                    head.insert(end,mark);
+                } else continue;
+            }
+            string &tail = src[at.at(l.tail)], jump = "\tjp c,"+label(l.head)+"\r\n";
+            size_t pos = tail.find(jump);
+            if (pos != string::npos) tail.replace(pos,jump.size(),"\tjp c,"+name+"\r\n");
+        }
     }
 
     // Specialize the runtime's save/restore copies at calls with a known
@@ -1583,7 +1739,6 @@ struct RuntimePass {
         divide();
         signedDivide();
         realMultiply();
-        frames();
         comparisons();
         for (auto it = at.lower_bound(v.entry); it != at.end(); ++it) {
             if (op(it->first).rfind("ld hl,0",0)==0) arrayTests(it->first);
@@ -1592,6 +1747,12 @@ struct RuntimePass {
         constantMultiply();
         constantBase();
         branches();
+        oddBranches();
+        smallAdds();
+        caseTables();
+        // Last: the liveness scan follows the runtime's own save and restore.
+        frames();
+        skipReloads();
         if (extra.empty()) return;
         // Reserve 1 KiB for the stack and bound helper size conservatively.
         // A listing data line holds at most 12 bytes. The generated helpers
