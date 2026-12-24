@@ -107,6 +107,14 @@ def check(name, version):
         listing = (fast/'FAST.MAC').read_text()
         assert listing.count('increment and compare') == 2
         assert 'indexed zero test' in listing and 'constant word comparison' in listing
+    if name == 'RELOPS':
+        listing = (fast/'FAST.MAC').read_text()
+        for rel in ['lt', 'le', 'gt', 'ge', 'eq', 'ne']:
+            assert f' constant {rel} branch' in listing, rel
+            assert re.search(rf'; [0-9A-F]{{4}} {rel} branch', listing), rel
+    if name == 'MULK':
+        listing = (fast/'FAST.MAC').read_text()
+        assert listing.count('multiply by') >= 20 and 'constant multiplier' in listing
     if name == 'TTT':
         assert b'6493' in result and c3 < 0.8*c1
         assert execute(binary, name, args=('3',))[0] == execute(fast/'FAST.COM', name, args=('3',))[0]
@@ -211,7 +219,59 @@ begin
     writeln(k)
 end.
 ''')
-            for name in ['ARITH', 'BOUND', 'SIEVE', 'TTT', 'E', 'MMI', 'MM', 'FLOAT']:
+            # IF and WHILE on every relation, between variables and against
+            # constants at the signed limits. Each test is followed by
+            # another, so the fused branches leave dead registers behind.
+            consts = ['$8000', '-32767', '-1', '0', '1', '255', '256', '$7FFF']
+            tests = ''.join(
+                f'            if a {r} {k} then n := n + {1 << (i % 15)};\n'
+                for i, (r, k) in enumerate((r, k) for k in consts
+                                           for r in ['<', '<=', '>', '>=', '=', '<>']))
+            Path('RELOPS.PAS').write_text(f'''program Relops;
+var v: array[0..{len(values)-1}] of integer;
+    i,j,a,b,n,m: integer;
+begin
+{init}
+    for i := 0 to {len(values)-1} do begin
+        a := v[i];
+        for j := 0 to {len(values)-1} do begin
+            b := v[j];
+            n := 0;
+            if a < b then n := n + 1;
+            if a <= b then n := n + 2;
+            if a > b then n := n + 4;
+            if a >= b then n := n + 8;
+            if a = b then n := n + 16;
+            if a <> b then n := n + 32;
+            m := -20000;
+            while m < b div 2 do m := m + 5000;
+            write(n, ' ', m, ' ');
+        end;
+        n := 0;
+{tests}        writeln(n)
+    end
+end.
+''')
+            # Products with constants on either side, including zero, one,
+            # negative factors and the signed limits.
+            factors = ['0', '1', '2', '3', '5', '10', '40', '255', '256', '1000',
+                       '-1', '-3', '-10', '$7FFF', '$8000']
+            products = ''.join(f'        t[{2*n}] := a * {k};\n        t[{2*n+1}] := {k} * (a + 1);\n'
+                               for n, k in enumerate(factors))
+            Path('MULK.PAS').write_text(f'''program Mulk;
+var v: array[0..{len(values)-1}] of integer;
+    t: array[0..{2*len(factors)-1}] of integer;
+    i,j,a: integer;
+begin
+{init}
+    for i := 0 to {len(values)-1} do begin
+        a := v[i];
+{products}        for j := 0 to {2*len(factors)-1} do write(t[j], ' ');
+        writeln
+    end
+end.
+''')
+            for name in ['ARITH', 'BOUND', 'RELOPS', 'MULK', 'SIEVE', 'TTT', 'E', 'MMI', 'MM', 'FLOAT']:
                 check(name, version)
         fixture('FWD', '220030 ed4b0030 c9', '220030 444d0000 c9', '-O2')
         fixture('BACK', '220030 2a0030 23 220030 18f7 c9',

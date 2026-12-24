@@ -295,7 +295,7 @@ Lines disassemble(const string &image) {
     // Follow both sides of conditional branches, including calls into the
     // runtime. Preserve inline data, unreachable bytes and record padding.
     auto executable = [&](int p) { return p >= origin && p < limit; };
-    set<int> handlers, labels{origin};
+    set<int> handlers, labels{origin}, constants;
     // A direct store into a jump operand can retarget it at runtime.
     // Collect stores during decoding and apply them after all paths are known.
     // Also protect indirect entries in address tables and overlapping
@@ -488,7 +488,7 @@ Lines disassemble(const string &image) {
             }
             // Also protect potential indirect entries loaded as 16-bit constants.
             if ((b[pc] & 0xcf) == 1 && targetOK(word(b,pc+1)))
-                labels.insert(word(b,pc+1));
+                (turbo ? constants : labels).insert(word(b,pc+1));
             if (!turbo && (b[pc]==0x22 || b[pc]==0x32)) {
                 int addr=word(b,pc+1);
                 if (executable(addr)) protectedByte[addr]=true;
@@ -595,6 +595,16 @@ Lines disassemble(const string &image) {
         if (todo.empty()) break;
     }
 
+    // Turbo Pascal never enters its own code between instruction bytes, so
+    // an integer constant that happens to point inside a decoded instruction
+    // is not an entry. Splitting that instruction would leave it as data.
+    for (int q : constants) {
+        auto it = code.upper_bound(q);
+        bool inside = it != code.begin() && prev(it)->first < q &&
+                      q < prev(it)->first + prev(it)->second.size;
+        if (!inside) labels.insert(q);
+    }
+
     Lines out = {"; comopt Z80 listing v1", "\t.z80","\taseg","\torg 0100h"};
     if (turbo) out.push_back(turbo->runtimeHeader());
     for (int p = origin; p < end;) {
@@ -636,7 +646,10 @@ struct RuntimePass {
     map<int,size_t> at;
     Lines extra;
 
-    RuntimePass(Lines &lines, const Pascal &version) : src(lines), v(version) {
+    Lines original;               // the listing before any -O2 change
+    map<string,int> helpers;      // runtime helper -> registers it writes
+
+    RuntimePass(Lines &lines, const Pascal &version) : src(lines), v(version), original(lines) {
         for (size_t i = 0; i < src.size(); ++i) {
             size_t p = src[i].find("\t;");
             if (p != string::npos && src[i].size() == p+6)
@@ -644,10 +657,11 @@ struct RuntimePass {
         }
     }
 
-    string op(int pc) const {
+    string op(int pc, bool before = false) const {
         auto it = at.find(pc);
-        if (it == at.end() || src[it->second].empty()) return "";
-        const string &s = src[it->second];
+        const Lines &lines = before ? original : src;
+        if (it == at.end() || lines[it->second].empty()) return "";
+        const string &s = lines[it->second];
         return s.substr(1,s.find("\t;")-1);
     }
 
@@ -710,7 +724,7 @@ struct RuntimePass {
         // quotient byte is zero and D is already the initial remainder.
         emit({"XDIV:","ld a,b","or a","jr nz,XWIDE","ld a,d","cp c","jr c,XBYTE",
               "ld a,c","or a","jr nz,XWIDE","xor a","ld h,a","ld l,a","jp "+wordVal(p+3),
-              "XBYTE:","ld h,e","ld l,b"});
+              "XBYTE:","bit 7,c","jp z,XBFAST","ld h,e","ld l,b"});
         for (int i = 0; i < 8; ++i) {
             string n = to_string(i);
             // A ninth remainder bit forces subtraction even if A alone is < C.
@@ -731,6 +745,36 @@ struct RuntimePass {
                   "add hl,bc",skip+":","ccf","ex de,hl"});
         }
         emit({"dec a","jr nz,XFOUR","adc hl,hl","jp "+wordVal(p+22)});
+
+        // A byte divisor below 80h keeps 2*remainder+1 within eight bits,
+        // so the ninth-bit test can go. E shifts out dividend bits and takes
+        // quotient bits. Leave HL, DE and BC as the general byte path does.
+        emit({"XBFAST:"});
+        for (int i = 0; i < 8; ++i) {
+            string n = "XF"+to_string(i);
+            emit({"sla e","rla","cp c","jr c,"+n,"sub c","inc e",n+":"});
+        }
+        emit({"ld l,e","ld h,b","ld d,b","ld e,a","jp "+wordVal(p+22)});
+    }
+
+    // DIV and MOD first take absolute values through two CALLs. When neither
+    // operand is negative those leave HL and DE alone, so go straight to the
+    // division with the saved sign (A = H xor D and its flags) on the stack,
+    // as the runtime does. Negative operands continue in the runtime.
+    void signedDivide() {
+        int d = v.divCore-0x12;
+        if (!helpers.count(label(d))) return;
+        auto a = at.find(d), b = at.find(d+5);
+        if (a == at.end() || b == at.end() || b->second != a->second+3 ||
+            op(d) != "ld a,h" || op(d+1) != "or l" || op(d+2).rfind("jp z,L",0) != 0 ||
+            op(d+5) != "ld a,h" || op(d+16) != "ld b,h" || op(d+17) != "ld c,l" ||
+            op(d+18) != "jp XDIV") return;
+        string zero = op(d+2).substr(5);
+        src[a->second] = "\tjp XSDIV\t;"+hex4(d);
+        src[a->second+1] = "\tnop";
+        src[a->second+2] = "\tnop";
+        emit({"XSDIV:","ld a,h","or l","jp z,"+zero,"ld a,h","or d","jp m,"+wordVal(d+5),
+              "ld a,h","xor d","push af","ld b,h","ld c,l","jp XDIV"});
     }
 
     void realMultiply() {
@@ -789,6 +833,306 @@ struct RuntimePass {
         }
     }
 
+    map<string,string> kind;  // call operand -> relation
+
+    // Find the integer relational, multiply and divide helpers before any
+    // change to the listing.
+    void findHelpers() {
+        int cmp = v.divCore + 0x51;
+        bool core = matches(cmp,{"ex de,hl","ld a,h","xor d","ld a,h","jp m,"+label(cmp+12),
+                                 "cp d","ret nz","ld a,l","cp e","ret","rla","ret"});
+        struct Rel { const char *name; int offset; Lines body; };
+        const Rel rels[] = {
+            {"eq",0x76,{"or a","sbc hl,de","ld hl,00001h","ret z","dec hl","ret"}},
+            {"ne",0x63,{"or a","sbc hl,de","ld hl,00001h","ret nz","dec hl","ret"}},
+            {"ge",80,{"call "+label(cmp),"ld hl,00001h","ret nc","dec hl","ret"}},
+            {"le",61,{"call "+label(cmp),"ld hl,00001h","ret z","ret c","dec hl","ret"}},
+            {"gt",41,{"call "+label(cmp),"ld hl,00000h","ret z","ret c","inc hl","ret"}},
+            {"lt",21,{"call "+label(cmp),"ld hl,00001h","ret c","dec hl","ret"}}};
+        for (const Rel &r : rels) {
+            int w = v.mul - r.offset;
+            bool equality = r.offset == 0x76 || r.offset == 0x63;
+            if ((!equality && !core) || !matches(w,r.body)) continue;
+            kind[label(w)] = r.name;
+            // EQ and NE leave A alone; the signed compare loads it from H or L.
+            helpers[label(w)] = RH|RL|RF|(equality ? 0 : RA);
+            if (!equality) kind["XC"+to_string(r.offset)] = r.name;
+        }
+        // Integer multiply, DIV and MOD read DE and HL and may change every
+        // other register except the index registers. -O2 replaces parts of
+        // their code, so the liveness scan uses these summaries instead.
+        const int all = RA|RB|RC|RD|RE|RH|RL|RF;
+        int m = v.mul;
+        multiplier = matches(m,{"ld c,e","ld b,d","ex de,hl","ld hl,00000h","ld a,d","or a",
+                                "ld a,010h","jr nz,"+label(m+15),"ld d,e","ld a,008h",
+                                "add hl,hl","ex de,hl","add hl,hl","ex de,hl",
+                                "jr nc,"+label(m+22),"add hl,bc","dec a","jr nz,"+label(m+15),"ret"});
+        if (multiplier) helpers[label(m)] = all;
+        int p = v.divCore, d = p-0x12;
+        if (like(d,{"ld a,h","or l","jp z,L*","ld a,h","xor d","push af","call L*","ex de,hl",
+                    "call L*","ex de,hl"}) &&
+            like(p-2,{"ld b,h","ld c,l","xor a","ld h,a","ld l,a","ld a,011h",
+                         "adc hl,hl","sbc hl,bc","jr nc,"+label(p+13),"add hl,bc",
+                         "scf","ccf","rl e","rl d","dec a","jr nz,"+label(p+5),
+                         "ex de,hl","pop af","ret p","jr L*"})) {
+            helpers[label(d)] = all;
+            if (like(d+0x36,{"call "+label(d),"ex de,hl","bit 7,d","ret z","jr L*"}))
+                helpers[label(d+0x36)] = all;
+        }
+    }
+
+    bool multiplier = false;
+    // Like matches, but a pattern ending in * matches any operand suffix.
+    bool like(int pc, const Lines &ops) const {
+        auto it = at.find(pc);
+        for (const string &s : ops) {
+            if (it == at.end()) return false;
+            string o = op(it->first,true);
+            bool prefix = s.back() == '*';
+            if (prefix ? o.rfind(s.substr(0,s.size()-1),0) != 0 : o != s) return false;
+            ++it;
+        }
+        return true;
+    }
+
+    // HL times a constant, modulo 65536, by shifts and adds of a copy in DE.
+    static Lines times(int k, int &cycles) {
+        k &= 0xffff;
+        bool negate = k >= 0x8000;
+        if (negate) k = 0x10000-k;
+        Lines code;
+        cycles = 0;
+        if (k == 0) {
+            cycles = 10;
+            return {"ld hl,00000h"};
+        }
+        int top = 15;
+        while (!(k >> top & 1)) --top;
+        if (k & ((1 << top)-1)) {
+            code = {"ld d,h","ld e,l"};
+            cycles += 8;
+        }
+        for (int bit = top-1; bit >= 0; --bit) {
+            code.push_back("add hl,hl");
+            cycles += 11;
+            if (k >> bit & 1) {
+                code.push_back("add hl,de");
+                cycles += 11;
+            }
+        }
+        if (negate) {
+            code.insert(code.end(),{"xor a","sub l","ld l,a","sbc a,a","sub h","ld h,a"});
+            cycles += 24;
+        }
+        return code;
+    }
+
+    static int size(const Lines &code) {
+        int n = 0;
+        for (const string &s : code)
+            n += s.rfind("ld hl,0",0) == 0 || s.rfind("jp ",0) == 0 ? 3 : 1;
+        return n;
+    }
+
+    // Integer multiplication by a constant operand: PUSH HL / LD HL,K /
+    // POP DE / CALL mul, or LD HL,K / PUSH HL / expression / POP DE /
+    // CALL mul. The runtime also leaves BC, DE, A and F changed, so the
+    // shifts replace it only where those registers are dead afterwards.
+    void constantMultiply() {
+        if (!multiplier) return;
+        const string mul = "call "+label(v.mul);
+        const int clobbered = RB|RC|RD|RE|RA|RF;
+        for (auto it = at.lower_bound(v.entry); it != at.end(); ++it) {
+            int pc = it->first;
+            string load = op(pc);
+            if (op(pc) == "push hl" && op(pc+1).rfind("ld hl,0",0) == 0 &&
+                block(pc,8,{"push hl",op(pc+1),"pop de",mul}) && dead(pc+8,clobbered)) {
+                int cycles;
+                Lines code = times(stoi(op(pc+1).substr(6,5),nullptr,16),cycles);
+                if (cycles > 150) continue;
+                product(pc,4,8,code,op(pc+1).substr(6));
+                continue;
+            }
+            // The operand must load HL first: HL held K there before.
+            string first = op(pc+4);
+            if (load.rfind("ld hl,0",0) != 0 || op(pc+3) != "push hl" ||
+                (first.rfind("ld hl,0",0) != 0 && first.rfind("ld hl,(0",0) != 0)) continue;
+            // Find the matching POP DE / CALL mul. The operand in between
+            // must use balanced pushes and pops and no other stack access,
+            // control transfer or label.
+            int depth = 0, q = -1;
+            auto x = next(it,2);
+            for (int n = 0; x != at.end() && n < 40; ++x, ++n) {
+                string s = op(x->first);
+                if (s == "pop de" && !depth) {
+                    if (op(x->first+1) == mul) q = x->first;
+                    break;
+                }
+                if (s.rfind("push ",0) == 0) ++depth;
+                else if (s.rfind("pop ",0) == 0 && --depth < 0) break;
+                else if (s.empty() || s.find("sp") != string::npos || s.rfind("call",0) == 0 ||
+                         s.rfind("jp",0) == 0 || s.rfind("jr",0) == 0 || s.rfind("ret",0) == 0 ||
+                         s.rfind("rst",0) == 0 || s.rfind("djnz",0) == 0) break;
+            }
+            if (q < 0) continue;
+            auto a = at.find(pc), b = at.find(q+4);
+            if (b == at.end()) continue;
+            bool plain = true;
+            for (size_t i = a->second; i < b->second; ++i)
+                if (src[i].empty() || src[i][0] != '\t' || src[i].find("\t;") == string::npos)
+                    plain = false;
+            if (!plain || !dead(q+4,clobbered)) continue;
+            int cycles;
+            Lines code = times(stoi(load.substr(6,5),nullptr,16),cycles);
+            if (cycles > 150) continue;
+            patch(pc,2,"constant multiplier",{"jr "+wordVal(pc+4),"nop","nop"});
+            product(q,2,4,code,load.substr(6));
+        }
+    }
+
+    // LD HL,base / PUSH HL / index / POP DE / ADD HL,DE where the index
+    // arithmetic uses DE: keep the base in BC instead. The index may only
+    // load and combine HL and DE. Afterwards BC and DE must be dead, since
+    // BC now holds the base and DE keeps the index's value, not the base.
+    void constantBase() {
+        static const set<string> pure = {"dec hl","inc hl","add hl,hl","add hl,de","ld d,h",
+            "ld e,l","ld h,000h","ld l,(hl)","ex de,hl","ld e,(hl)","ld d,(hl)"};
+        for (auto it = at.lower_bound(v.entry); it != at.end(); ++it) {
+            int pc = it->first;
+            string base = op(pc), first = op(pc+4);
+            if (base.rfind("ld hl,0",0) != 0 || op(pc+3) != "push hl" ||
+                (first.rfind("ld hl,0",0) != 0 && first.rfind("ld hl,(0",0) != 0)) continue;
+            auto x = next(it,2);
+            bool usesDE = false;
+            int q = -1, depth = 0;
+            for (int n = 0; x != at.end() && n < 24; ++x, ++n) {
+                string s = op(x->first);
+                // Inner PUSH HL / POP DE pairs save a partial product.
+                if (s == "push hl") { ++depth; continue; }
+                if (s == "pop de" && depth) { --depth; usesDE = true; continue; }
+                if (s == "pop de") {
+                    if (op(x->first+1) == "add hl,de") q = x->first;
+                    break;
+                }
+                if (s.rfind("ld hl,0",0) == 0 || s.rfind("ld hl,(0",0) == 0) continue;
+                if (!pure.count(s)) break;
+                usesDE |= s == "ld d,h" || s == "ld e,l" || s == "ex de,hl" ||
+                          s == "ld e,(hl)" || s == "ld d,(hl)";
+            }
+            if (q < 0 || !usesDE) continue;
+            auto a = at.find(pc), b = at.find(q+2);
+            if (b == at.end()) continue;
+            bool plain = true;
+            for (size_t i = a->second; i < b->second; ++i)
+                if (src[i].empty() || src[i][0] != '\t' || src[i].find("\t;") == string::npos)
+                    plain = false;
+            if (!plain || !dead(q+2,RB|RC|RD|RE)) continue;
+            patch(pc,2,"base in BC",{"ld bc,"+base.substr(6),"nop"});
+            patch(q,2,"add base",{"add hl,bc","nop"});
+        }
+    }
+
+    // Replace count lines spanning bytes at pc with the product code,
+    // jumping out to appended code if it does not fit.
+    void product(int pc, size_t count, int bytes, Lines code, const string &k) {
+        string name = "multiply by "+k;
+        int need = size(code);
+        if (need <= bytes) {
+            code.insert(code.end(),bytes-need,"nop");
+            patch(pc,count,name,code);
+            return;
+        }
+        string out = "M"+hex4(pc);
+        Lines jump = {"jp "+out};
+        jump.insert(jump.end(),bytes-3,"nop");
+        patch(pc,count,name,jump);
+        emit({out+":"});
+        emit(code);
+        emit({"jp "+wordVal(pc+bytes)});
+    }
+
+    // Fuse a relational helper and the IF/WHILE test of its Boolean result
+    // (CALL rel / BIT 0,L / JP Z,false) into a direct conditional jump when
+    // both successors overwrite HL, A and F before reading them. DE keeps
+    // its original value. A comparison with a constant runs in place.
+    void branches() {
+        const int live = RA|RF|RH|RL;
+        for (auto it = at.lower_bound(v.entry); it != at.end(); ++it) {
+            int pc = it->first;
+            string call = op(pc), test = op(pc+3), jump = op(pc+5);
+            if (call.rfind("call ",0) != 0 || test != "bit 0,l" ||
+                jump.rfind("jp z,L",0) != 0) continue;
+            auto k = kind.find(call.substr(5));
+            if (k == kind.end()) continue;
+            const string rel = k->second, fail = jump.substr(5);
+            int no = target(fail), yes = pc+8;
+            if (!block(pc,8,{call,test,jump}) || !dead(no,live) || !dead(yes,live)) continue;
+            bool eq = rel == "eq" || rel == "ne";
+            string load = op(pc-4);
+            int start = pc-5;
+            if (load.rfind("ld hl,0",0) == 0 &&
+                block(start,13,{"push hl",load,"pop de",call,test,jump}) &&
+                dead(no,live|RD|RE) && dead(yes,live|RD|RE)) {
+                // Left operand in HL, constant K on the right.
+                int K = stoi(load.substr(6,5),nullptr,16);
+                Lines body;
+                if (eq) {
+                    string lo = "cp "+byteVal(K & 255), hi = "cp "+byteVal(K >> 8);
+                    if (rel == "eq")
+                        body = {"ld a,l",lo,"jp nz,"+fail,"ld a,h",hi,"jp nz,"+fail};
+                    else
+                        body = {"ld a,l",lo,"jp nz,"+wordVal(yes),"ld a,h",hi,"jp z,"+fail};
+                } else {
+                    // Signed HL < K' after flipping both sign bits; LE and GT
+                    // compare with K+1. K = 7FFFh makes LE true and GT false.
+                    bool inclusive = rel == "le" || rel == "gt";
+                    bool less = rel == "lt" || rel == "le";
+                    // With K = 8000h, LT is never true and GE always: the
+                    // biased bound is zero and the subtraction never borrows.
+                    if (inclusive && K == 0x7fff)
+                        body = less ? Lines{} : Lines{"jp "+fail};
+                    else {
+                        int bound = ((K + (inclusive ? 1 : 0)) ^ 0x8000) & 0xffff;
+                        body = {"ld a,h","xor 080h","ld h,a","ld a,l","sub "+byteVal(bound & 255),
+                                "ld a,h","sbc a,"+byteVal(bound >> 8),
+                                string(less ? "jp nc," : "jp c,")+fail};
+                    }
+                }
+                // Pad to the original 13 bytes. Only LD A,r, LD H,A and NOP
+                // are one byte; jumps are three and the rest two.
+                int bytes = 0;
+                for (const string &s : body)
+                    bytes += s.rfind("ld a,",0) == 0 || s == "ld h,a" ? 1 :
+                             s.rfind("jp",0) == 0 ? 3 : 2;
+                body.insert(body.end(),13-bytes,"nop");
+                patch(start,6,"constant "+rel+" branch",body);
+                continue;
+            }
+            // M80 keeps six significant characters, so the three labels
+            // differ in their first letter.
+            string name = "B"+hex4(pc), opp = "N"+hex4(pc), done = "F"+hex4(pc);
+            patch(pc,3,rel+" branch",{"jp "+name,"nop","nop","nop","nop","nop"});
+            emit({name+":"});
+            if (eq) {
+                emit({"or a","sbc hl,de",string(rel == "eq" ? "jp nz," : "jp z,")+fail,
+                      "jp "+wordVal(yes)});
+                continue;
+            }
+            // Same flags as the runtime compare: C when the left operand (DE
+            // at the call) is less, Z when equal. Opposite signs leave Z clear
+            // and RLA sets C from the left operand's sign.
+            string t = wordVal(yes);
+            bool less = rel == "lt" || rel == "le";
+            emit({"ex de,hl","ld a,h","xor d","ld a,h","jp m,"+opp,"cp d","jp nz,"+done,
+                  "ld a,l","cp e",done+":"});
+            if (rel == "lt") emit({"jp c,"+t,"jp "+fail});
+            if (rel == "ge") emit({"jp c,"+fail,"jp "+t});
+            if (rel == "le") emit({"jp z,"+t,"jp c,"+t,"jp "+fail});
+            if (rel == "gt") emit({"jp z,"+fail,"jp c,"+fail,"jp "+t});
+            emit({opp+":","rla","jp c,"+(less ? t : fail),"jp "+(less ? fail : t)});
+        }
+    }
+
     // Keep absolute addresses and reject any secondary entry into a match.
     bool block(int pc, int bytes, const Lines &ops) const {
         auto a = at.find(pc), b = at.find(pc+bytes);
@@ -802,6 +1146,322 @@ struct RuntimePass {
         for (const string &s : body) text += "\r\n"+string(s.back()==':' ? "" : "\t")+s;
         src[line] = text;
         for (size_t k = 1; k < count; ++k) src[line+k].clear();
+    }
+
+    enum { RA=1, RB=2, RC=4, RD=8, RE=16, RH=32, RL=64, RF=128 };
+
+    static int regs(const string &s) {
+        static const map<string,int> names = {{"a",RA},{"b",RB},{"c",RC},{"d",RD},
+            {"e",RE},{"h",RH},{"l",RL},{"bc",RB|RC},{"de",RD|RE},{"hl",RH|RL},
+            {"af",RA|RF},{"(hl)",RH|RL},{"(de)",RD|RE},{"(bc)",RB|RC}};
+        auto it = names.find(s);
+        if (it != names.end()) return it->second;
+        // An immediate or an absolute memory operand reads no register.
+        if (s.size() >= 4 && s[0] == '0' && s.back() == 'h') return 0;
+        if (s.size() >= 6 && s.front() == '(' && s[1] == '0' && s.substr(s.size()-2) == "h)") return 0;
+        // Index registers and indexed memory are not tracked.
+        if (s == "ix" || s == "iy" || s.rfind("(ix",0) == 0 || s.rfind("(iy",0) == 0) return 0;
+        return -1;
+    }
+
+    static int target(const string &s) {
+        if (s.size() != 5 || s[0] != 'L') return -1;
+        return stoi(s.substr(1),nullptr,16);
+    }
+
+    // True if no path from pc reads a register in mask before writing it.
+    // Unknown instructions, indirect jumps and runtime code that -O2 has
+    // changed count as reads. Calls are followed into their targets with a
+    // return stack. A callee may move its return address into IX or IY to
+    // pop its arguments, as Turbo procedures do, but must restore it before
+    // RET. A RET of the starting routine must leave the registers dead after
+    // every call of an application procedure, since Turbo enters those only
+    // by CALL. An instruction that keeps some flags, such as ADD HL or INC r,
+    // neither reads nor kills F.
+    struct Frame { int ret, pushed, stashReg; bool stashed; };
+    struct Walk {
+        int start = -1;       // where the outermost routine was entered
+        vector<Frame> calls;
+        int pushed = 0;       // net pushes in the current routine
+        bool stashed = false; // the return address is in a register:
+        int stashReg = 0;     // that pair's mask, or -1 for IX or IY
+        vector<int> slots;    // pushes during the walk: 1 high, 2 low tracked
+        bool tracked() const {
+            return any_of(slots.begin(),slots.end(),[](int t) { return t != 0; });
+        }
+    };
+    mutable map<pair<set<int>,int>,int> returnMemo;  // 0 live, 1 dead, 2 in progress
+    mutable int returnDepth = 0;
+    mutable map<int,set<int>> owners;  // application address -> routine entries
+    bool dead(int pc, int mask) const {
+        int budget = 4000;
+        Walk w;
+        w.start = pc;
+        return deadFrom(pc,mask,w,budget);
+    }
+
+    // Each application address belongs to the routines whose own jumps
+    // reach it from their entry: the main program at v.entry, or a CALL
+    // target. A CALL continues at the next instruction.
+    void findOwners() const {
+        if (!owners.empty()) return;
+        set<int> entries = {v.entry};
+        for (auto it = at.lower_bound(v.entry); it != at.end(); ++it) {
+            string s = op(it->first,true);
+            if (s.rfind("call L",0) == 0 && target(s.substr(5)) >= v.entry)
+                entries.insert(target(s.substr(5)));
+        }
+        for (int e : entries) {
+            vector<int> work = {e};
+            while (!work.empty()) {
+                int pc = work.back();
+                work.pop_back();
+                if (pc < v.entry || !at.count(pc) || !owners[pc].insert(e).second) continue;
+                string s = op(pc,true);
+                auto next = at.upper_bound(pc);
+                auto comma = s.find(',');
+                string last = comma == string::npos ? s.substr(s.find(' ')+1) : s.substr(comma+1);
+                bool jump = s.rfind("jp ",0) == 0 || s.rfind("jr ",0) == 0 || s.rfind("djnz ",0) == 0;
+                if (jump && target(last) >= 0) work.push_back(target(last));
+                bool stops = s == "ret" || s.rfind("jp (",0) == 0 ||
+                             (jump && comma == string::npos && s.rfind("djnz",0) != 0);
+                if (!stops && next != at.end()) work.push_back(next->first);
+            }
+        }
+    }
+
+    // A RET of the routine entered at start returns after a CALL of that
+    // routine. The main program never returns.
+    bool deadAfterReturn(int start, int mask) const {
+        findOwners();
+        auto own = owners.find(start);
+        if (own == owners.end() || own->second.count(v.entry)) return false;
+        auto key = make_pair(own->second,mask);
+        auto memo = returnMemo.find(key);
+        // A return reached again while its own check runs adds no new read.
+        if (memo != returnMemo.end()) return memo->second != 0;
+        returnMemo[key] = 2;
+        ++returnDepth;
+        bool ok = true;
+        for (auto it = at.lower_bound(v.entry); ok && it != at.end(); ++it) {
+            string s = op(it->first,true);
+            if (s.rfind("call L",0) != 0 || !key.first.count(target(s.substr(5)))) continue;
+            auto next = at.upper_bound(it->first);
+            int budget = 4000;
+            Walk w;
+            w.start = next == at.end() ? -1 : next->first;
+            if (w.start < 0 || !deadFrom(w.start,mask,w,budget)) ok = false;
+        }
+        // A nested result may rest on an outer check's assumption, so only
+        // an outermost result or a live one is kept.
+        --returnDepth;
+        if (ok && returnDepth) returnMemo.erase(key);
+        else returnMemo[key] = ok;
+        return ok;
+    }
+
+    bool deadFrom(int pc, int mask, Walk w, int &budget) const {
+        while (mask || w.tracked()) {
+            if (--budget < 0 || !at.count(pc)) return false;
+            size_t line = at.at(pc);
+            if (pc < v.entry && src[line] != original[line]) return false;
+            string s = op(pc,true);
+            auto next = at.upper_bound(pc);
+            if (s.empty() || next == at.end()) return false;
+            int after = next->first;
+            auto sp = s.find(' ');
+            string name = s.substr(0,sp), args = sp == string::npos ? "" : s.substr(sp+1);
+            string x = args.substr(0,args.find(',')),
+                   y = args.find(',') == string::npos ? "" : args.substr(args.find(',')+1);
+            int read = 0, write = 0;
+            bool index = s.find("ix") != string::npos || s.find("iy") != string::npos;
+            if (index && w.stashed && w.stashReg < 0 && !(name == "push" && (x == "ix" || x == "iy")))
+                return false;
+            if (name == "nop" || s == "scf") {
+            } else if (name == "ld") {
+                int rx = regs(x), ry = regs(y);
+                if (rx < 0 || ry < 0 || x == "sp") return false;
+                bool memx = x[0] == '(';
+                read = ry | (memx ? rx : 0);
+                write = memx ? 0 : rx;
+            } else if ((name == "push" || name == "pop") && (x == "ix" || x == "iy")) {
+                // Index registers are not tracked, only the stack depth.
+                bool inCall = !w.calls.empty();
+                if (name == "pop" && inCall && !w.pushed && !w.stashed) {
+                    w.stashed = true;
+                    w.stashReg = -1;
+                } else if (name == "push" && inCall && !w.pushed && w.stashed && w.stashReg < 0) {
+                    w.stashed = false;
+                    w.stashReg = 0;
+                } else if (name == "pop" && inCall && !w.pushed) return false;
+                else if (name == "push") {
+                    ++w.pushed;
+                    w.slots.push_back(0);
+                } else {
+                    --w.pushed;
+                    if (!w.slots.empty() && w.slots.back()) return false;
+                    if (!w.slots.empty()) w.slots.pop_back();
+                }
+            } else if (name == "push" || name == "pop") {
+                int r = regs(x);
+                if (r <= 0 || x[0] == '(') return false;
+                // A pushed register stays tracked in its stack slot. A pop
+                // moves the high and low halves into the popped pair.
+                int hi = r & (RA|RB|RD|RH), lo = r & (RF|RC|RE|RL);
+                bool top = !w.calls.empty() && !w.pushed;  // at the return address
+                if (name == "push" && top && w.stashed && w.stashReg == r) {
+                    w.stashed = false;  // the return address goes back
+                    w.stashReg = 0;
+                } else if (name == "push") {
+                    ++w.pushed;
+                    w.slots.push_back((mask & hi ? 1 : 0) | (mask & lo ? 2 : 0));
+                } else if (top && !w.stashed) {
+                    // Pop the return address to reach the arguments.
+                    w.stashed = true;
+                    w.stashReg = r;
+                    mask &= ~r;
+                } else {
+                    if (w.stashReg > 0 && (w.stashReg & r)) return false;
+                    if (w.calls.empty() || w.pushed) --w.pushed;
+                    else if (w.stashed && w.calls.back().pushed > 0) --w.calls.back().pushed;
+                    else return false;
+                    int taint = 0;
+                    if (!w.slots.empty()) {
+                        taint = w.slots.back();
+                        w.slots.pop_back();
+                    }
+                    mask = (mask & ~r) | (taint & 1 ? hi : 0) | (taint & 2 ? lo : 0);
+                }
+            } else if (s == "ex (sp),hl") {
+                // Only a runtime copy of the return address: EX (SP),HL /
+                // LD (nn),HL / EX (SP),HL leaves every register and the stack.
+                auto third = next == at.end() ? next : std::next(next);
+                string store = op(after,true);
+                if (third == at.end() || store.rfind("ld (0",0) != 0 ||
+                    store.substr(store.size()-3) != ",hl" || op(third->first,true) != s)
+                    return false;
+                auto fourth = std::next(third);
+                if (fourth == at.end()) return false;
+                pc = fourth->first;
+                continue;
+            } else if (s == "exx") {
+                // Only A and F stay in the same bank.
+                if ((mask & ~(RA|RF)) || w.stashReg > 0) return false;
+            } else if (s == "ldir" || s == "lddr" || s == "ldi" || s == "ldd") {
+                read = write = RB|RC|RD|RE|RH|RL;
+            } else if (s == "rla" || s == "rra" || s == "ccf") {
+                read = write = (s == "ccf" ? 0 : RA)|RF;
+            } else if (s == "rlca" || s == "rrca" || s == "cpl") {
+                read = write = RA;
+            } else if (s == "neg") {
+                read = RA;
+                write = RA|RF;
+            } else if (name == "rl" || name == "rr" || name == "rlc" || name == "rrc" ||
+                       name == "sla" || name == "sra" || name == "srl") {
+                int r = regs(x);
+                if (r <= 0) return false;
+                read = r|(name == "rl" || name == "rr" ? RF : 0);
+                write = (x[0] == '(' ? 0 : r)|RF;
+            } else if (name == "set" || name == "res") {
+                int r = regs(y);
+                if (r <= 0) return false;
+                read = r;
+                write = y[0] == '(' ? 0 : r;
+            } else if (s == "ex de,hl") {
+                if (w.stashReg > 0 && (w.stashReg & (RD|RE|RH|RL))) return false;
+                int d = mask & (RD|RE), h = mask & (RH|RL);
+                mask = (mask & ~(RD|RE|RH|RL)) | (d << 2) | (h >> 2);
+            } else if ((name == "inc" || name == "dec") && (x == "ix" || x == "iy")) {
+            } else if (name == "inc" || name == "dec") {
+                int r = regs(x);
+                if (r <= 0) return false;
+                read = r;
+                write = x[0] == '(' ? 0 : r;
+            } else if (name == "add" && x == "hl") {
+                int r = regs(y);
+                if (r <= 0 || y[0] == '(') return false;
+                read = RH|RL|r;
+                write = RH|RL;
+            } else if ((name == "adc" || name == "sbc") && x == "hl") {
+                int r = regs(y);
+                if (r <= 0 || y[0] == '(') return false;
+                read = RH|RL|r|RF;
+                write = RH|RL|RF;
+            } else if ((s == "or a" || s == "and a") && op(after,true).rfind("sbc hl,",0) == 0) {
+                // Clears carry for the subtraction; SBC replaces every flag.
+                write = RF;
+            } else if (name == "add" || name == "adc" || name == "sub" || name == "sbc" ||
+                       name == "and" || name == "or" || name == "xor" || name == "cp") {
+                string val = y.empty() ? x : y;
+                if ((name == "add" || name == "adc" || name == "sbc") && (x != "a" || y.empty()))
+                    return false;
+                int r = regs(val);
+                if (r < 0 || (val[0] == '(' && val != "(hl)")) return false;
+                read = RA|r|(name == "adc" || name == "sbc" ? RF : 0);
+                write = RF|(name == "cp" ? 0 : RA);
+            } else if (name == "bit") {
+                int r = regs(y);
+                if (r <= 0) return false;
+                read = r;
+            } else if (name == "call" && helpers.count(x)) {
+                // A verified comparison, multiply, DIV or MOD reads DE and
+                // HL and writes the registers in its summary.
+                read = RD|RE|RH|RL;
+                write = helpers.at(x);
+            } else if (name == "call" && y.empty()) {
+                int t = target(x);
+                if (t < 0 || w.calls.size() >= 8) return false;
+                w.calls.push_back({after,w.pushed,w.stashReg,w.stashed});
+                w.pushed = 0;
+                w.stashed = false;
+                w.stashReg = 0;
+                pc = t;
+                continue;
+            } else if (name == "ret") {
+                bool conditional = !x.empty();
+                if (conditional && (mask & RF)) return false;
+                Walk back = w;
+                int to;
+                if (w.calls.empty()) {
+                    // Popping a value pushed during the walk is a jump.
+                    if (w.pushed > 0 || w.tracked() || !deadAfterReturn(w.start,mask)) return false;
+                    if (!conditional) return true;
+                    to = -1;
+                } else {
+                    if (w.pushed || w.stashed) return false;
+                    const Frame &f = back.calls.back();
+                    to = f.ret;
+                    back.pushed = f.pushed;
+                    back.stashed = f.stashed;
+                    back.stashReg = f.stashReg;
+                    back.calls.pop_back();
+                }
+                if (!conditional) {
+                    pc = to;
+                    w = back;
+                    continue;
+                }
+                if (to >= 0 && !deadFrom(to,mask,back,budget)) return false;
+            } else if (name == "jp" || name == "jr" || name == "djnz") {
+                if (name == "djnz") {
+                    if (mask & RB) return false;
+                    y = x;
+                }
+                if (y.empty()) {
+                    int t = target(x);
+                    if (t < 0) return false;
+                    pc = t;
+                    continue;
+                }
+                if ((mask & RF) && name != "djnz") return false;
+                int t = target(y);
+                if (t < 0 || !deadFrom(t,mask,w,budget)) return false;
+            } else return false;
+            if ((read & mask) || (w.stashReg > 0 && (write & w.stashReg))) return false;
+            mask &= ~write;
+            pc = after;
+        }
+        return true;
     }
 
     void arrayTests(int pc) {
@@ -825,6 +1485,21 @@ struct RuntimePass {
                 "jr z,"+done,"dec hl",done+":","jp "+wordVal(pc+18),"nop","nop"});
         } else if (index.rfind("ld hl,(0",0)==0) {
             load.insert(load.end(),{"push hl","ld hl,00000h","pop de",compare,"bit 0,l"});
+            string jump = op(pc+24);
+            if (jump.rfind("jp z,L",0) == 0) {
+                Lines fused = load;
+                fused.push_back(jump);
+                int no = target(jump.substr(5)), yes = pc+27;
+                if (block(pc,27,fused) && dead(no,RA|RF|RH|RL) && dead(yes,RA|RF|RH|RL)) {
+                    // IF/WHILE a[i] = 0: branch on DE itself. DE holds the
+                    // element on both paths, as before.
+                    patch(pc,fused.size(),"indexed zero branch",{index,"add hl,hl",
+                          "ld de,"+base.substr(6),"add hl,de","ld e,(hl)","inc hl","ld d,(hl)",
+                          "ld a,d","or e","jp nz,"+jump.substr(5),"jp "+wordVal(yes),
+                          "nop","nop","nop","nop","nop","nop","nop","nop"});
+                    return;
+                }
+            }
             if (!block(pc,24,load)) return;
             // 0 - DE borrows exactly when DE is nonzero. Convert carry
             // to 0 or -1, then increment. BIT preserves the same carry.
@@ -847,10 +1522,16 @@ struct RuntimePass {
         // exactly its A and carry. Recreate the Boolean and final BIT.
         // Equality, negative values and larger counters take the full path.
         string slow = "U"+hex4(pc);
-        patch(pc,ops.size(),"increment and compare",{load,"inc hl",store,"ld a,h","or a",
-              "jp nz,"+slow,"ld a,l","cp "+byteVal(stoi(limit.substr(6,5),nullptr,16)),
-              "jp nc,"+slow,"ld l,h","ld de,"+limit.substr(6),"bit 0,l",
-              "jp "+branch.substr(5),"nop"});
+        string cmp = "cp "+byteVal(stoi(limit.substr(6,5),nullptr,16));
+        if (dead(target(branch.substr(5)),RD|RE|RH|RL|RF))
+            // The loop head overwrites the Boolean, DE and the flags.
+            patch(pc,ops.size(),"increment and compare",{load,"inc hl",store,"ld a,h","or a",
+                  "jp nz,"+slow,"ld a,l",cmp,"jp c,"+branch.substr(5),"jp "+slow,
+                  "nop","nop","nop","nop","nop","nop","nop"});
+        else
+            patch(pc,ops.size(),"increment and compare",{load,"inc hl",store,"ld a,h","or a",
+                  "jp nz,"+slow,"ld a,l",cmp,"jp nc,"+slow,"ld l,h","ld de,"+limit.substr(6),
+                  "bit 0,l","jp "+branch.substr(5),"nop"});
         emit({slow+":","ex de,hl",limit,"call XC41","bit 0,l",branch,"jp "+wordVal(pc+28)});
     }
 
@@ -897,8 +1578,10 @@ struct RuntimePass {
         if (op(heap).rfind("ld hl,0",0) != 0 || op(heap+3).rfind("ld de,0",0) != 0)
             throw runtime_error("cannot locate Pascal heap and stack bounds");
         int stack = stoi(op(heap+3).substr(6,5),nullptr,16);
+        findHelpers();
         multiply();
         divide();
+        signedDivide();
         realMultiply();
         frames();
         comparisons();
@@ -906,6 +1589,9 @@ struct RuntimePass {
             if (op(it->first).rfind("ld hl,0",0)==0) arrayTests(it->first);
             else if (op(it->first).rfind("ld hl,(0",0)==0) countedLoop(it->first);
         }
+        constantMultiply();
+        constantBase();
+        branches();
         if (extra.empty()) return;
         // Reserve 1 KiB for the stack and bound helper size conservatively.
         // A listing data line holds at most 12 bytes. The generated helpers

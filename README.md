@@ -211,18 +211,43 @@ peepholes and matches the original instructions before redirecting
 specific runtime loops or application calls to appended Z80 routines.
 
 * Integer multiplication shifts the multiplier in A and unrolls both bytes.
+  Multiplication by a constant becomes shifts and adds of HL.
 * DIV and MOD share an eight-bit path when the divisor and quotient fit
   in one byte. Larger magnitudes use four division steps per iteration.
-  Turbo still handles signs and division by zero.
+  A byte divisor below 80h needs no ninth remainder bit, so its loop is
+  shorter. Nonnegative operands skip the two absolute-value calls. Turbo
+  still handles negative operands and division by zero.
 * Real multiplication unrolls eight mantissa shifts at a time.
 * Signed relational operators inline the comparison in the Boolean wrapper.
+  An IF or WHILE on an integer comparison branches on the flags instead,
+  without forming the Boolean. A comparison with a constant runs in the
+  original bytes, with both sign bits flipped so that an unsigned
+  subtraction gives the signed result.
 * Constant word subscripts fold into direct loads before equality tests.
-  Indexed zero tests use subtraction with borrow to form the Boolean.
+  Indexed zero tests use subtraction with borrow to form the Boolean, or
+  branch on the element itself in an IF or WHILE.
 * Increment-and-compare loops use an 8-bit comparison when the incremented
   counter is nonnegative and strictly below a byte-sized bound. The full
   signed comparison handles all other cases.
+* An array base pushed around index arithmetic that uses DE is kept in BC.
 * Fixed-size recursive frame copies of 8 64 bytes use an unrolled sequence
   of LDI instructions, retaining the runtime's heap check and error path.
+
+The branch, constant multiplication and array base rewrites leave
+different values in registers than the original: no Boolean in HL, or
+changed BC, DE, A or flags. They apply only where a liveness scan of the
+original listing shows that every path overwrites those registers before
+reading them. The scan follows jumps, and calls into the runtime with a
+return stack. It tracks register values saved on the stack, and the
+return address that a procedure pops to reach its arguments. Multiply,
+DIV, MOD and the comparison helpers have fixed summaries. A procedure's
+RET continues after every CALL of that procedure, since Turbo enters
+procedures only by CALL. Any instruction it does not model counts as a
+read.
+
+In Turbo images, a 16-bit constant that points inside a decoded
+instruction no longer becomes a label. Such a label split the instruction
+into data and blocked rewrites around it.
 
 The original code addresses stay fixed. The startup heap pointer moves
 past the new code. The pass checks the static stack boundary with a 1 KiB
@@ -235,12 +260,12 @@ span all three compiler versions. The size column shows file growth.
 
 | Program | Cycles saved | Extra bytes |
 |---|---:|---:|
-| SIEVE | 16.5% | 23 |
-| TTT | 8.9–9.1% | 234 |
-| E | 55.1–55.6% | 284 |
-| MMI | 20.9% | 305 |
-| MM | 20.2% | 245 |
-| FLOAT | 12.6–12.9% | 144–245 |
+| SIEVE | 29.8% | 23 |
+| TTT | 33.1–33.3% | 488–504 |
+| E | 64.0–65.8% | 369–416 |
+| MMI | 24.2–24.3% | 381–451 |
+| MM | 20.7% | 245 |
+| FLOAT | 12.6–12.9% | 245 |
 
 ## Regression tests
 
@@ -262,7 +287,10 @@ The Pascal suite uses TURBOCL.COM in temporary directories. Set TP1_DIR,
 TP2_DIR or TP3_DIR to override the corresponding compiler directory
 under ~/github/cpm_compilers. It checks both modes on the six benchmarks
 and on 400 signed operand pairs for each compiler. BOUND checks negative
-counters, the 255/256 boundary and array comparisons. It compares the
+counters, the 255/256 boundary and array comparisons. RELOPS branches on
+every relation between those operands and against constants at the
+signed limits. MULK multiplies them by constants on either side,
+including zero, negative factors, 7FFFh and 8000h. It compares the
 original listing's linked bytes, runtime bytes in default mode, output
 (excluding TTT's elapsed time), and emulated Z80 cycles. Fixtures also
 cover branch targets, overlapping instructions, data, indexing, stack
