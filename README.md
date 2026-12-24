@@ -485,17 +485,41 @@ rule that followed only a procedure address passed in DE.
   themselves step over such helpers to their single known return, so
   an unresolved inline byte never becomes a code address.
 
+Running `toolaudit.py` with these walks optimized every compiler,
+assembler and linker that perfrun uses. That found five ways a walk could
+mistake data for code, now guarded:
+
+* The marker page for return addresses is chosen per image, so that no
+  constant in the code can equal a marker. RML Algol's ARUN pushes
+  `0FFFFh` as a stack sentinel, which matched the old fixed page.
+* A target reached after LDIR, LDDR, LDI or LDD is ignored, since the
+  program may have moved code there. Hochstrasser Modula-2 relocates
+  itself this way.
+* Writes through an SP-relative pointer (`LD HL,n` / `ADD HL,SP`) update
+  the stack byte they address. A Whitesmith C helper rewrites a stack
+  slot this way, and the stale slot had looked like a return address.
+* Changing HL after `LD HL,(nn)` forgets that it came from the cell, so a
+  table jump in Manx AS and LN no longer marks the cell as a jump cell.
+* When a summary lists several returns and none at the CALL itself, an
+  exact walk of that call site is tried.
+
+Afterwards the audit passed all 495 cases. 24 cases differ only in a
+runtime that a tool copies into its output: the 15 earlier ones, plus
+BASIC/Z and Arnor BCPL runtimes that now contain optimized code.
+
 Discovery runs after direct tracing and repeats up to 16 rounds, since
 new code can expose new constants. It is skipped for Turbo Pascal,
 whose layout is known. `python3 test.py` covers an index dispatch, an
 inline string, a fresh-stack continuation, a jump cell, a helper that
-never returns and a DE change that redirects the jump.
+never returns and a DE change that redirects the jump. It also covers a
+cell load followed by arithmetic, a jump after a block move and a stack
+slot rewritten through SP.
 
 To measure coverage, every benchmark build in perfrun was profiled with
 ntvcm and each executed address checked against the listings. With the
 committed decoder, image bytes left as data took 6351 benchmark-percent
 of cycles (the sum over benchmarks of the share of cycles spent in
-undecoded image bytes). With these walks, that falls to 4574. 99
+undecoded image bytes). With these walks, that falls to 4574. 102
 benchmarks improve and none gets worse. For example, Pro Pascal,
 Microsoft FORTRAN and SuperSoft Ada SIEVE go from fully undecoded to
 fully decoded, and Arnor BCPL SIEVE to 1.5% undecoded. Executed addresses that land inside a

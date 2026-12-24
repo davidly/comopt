@@ -21,6 +21,7 @@
 // depends on its inline bytes is resolved.
 struct CodePointers {
     enum { A, B, C, D, E, H, L, B2, C2, D2, E2, H2, L2, A2, XH, XL, YH, YL, NREG };
+    enum { NONE = -0x100000, DESLOT = 3 };
     struct State {
         int pc;
         array<int,NREG> r;
@@ -32,6 +33,10 @@ struct CodePointers {
         bool read = false;       // read memory through the return address
         int zf = -1, sf = -1, cf = -1; // flags, tracked only in exact walks
         bool left = false;       // jumped into the caller's code, as for a switch
+        bool moved = false;      // ran a block move, which may relocate code
+        // Stack index addressed by HL, IX, IY and DE when each was formed
+        // from SP, as by LD HL,n / ADD HL,SP, or NONE.
+        array<int,4> sp{NONE,NONE,NONE,NONE};
     };
 
     const Bytes &b;
@@ -54,8 +59,25 @@ struct CodePointers {
     set<int> written;            // bytes that decoded code stores to
     size_t writtenFor = 0;
 
+    int page = -1;               // return marker page, or -1 for none
+
     CodePointers(const Bytes &image, int end, const map<int,Ins> &decoded)
-        : b(image), limit(end), code(decoded) {}
+        : b(image), limit(end), code(decoded) {
+        // A marker return address must not equal a constant the code can
+        // load, such as -1 pushed as a stack sentinel. Exclude the high
+        // byte of every possible 16-bit immediate, every 8-bit immediate,
+        // and the pages near zero and FFFFh that arithmetic often reaches.
+        array<bool,256> used{};
+        for (int p = origin; p < limit; ++p) {
+            int op = b[p];
+            if ((op & 0xcf) == 1 || op == 0x22 || op == 0x2a || op == 0x32 || op == 0x3a ||
+                (op & 0xc7) == 0xc2 || op == 0xc3 || (op & 0xc7) == 0xc4 || op == 0xcd)
+                used[b[p+2]] = true;
+            if ((op & 0xc7) == 6 || (op & 0xc7) == 0xc6) used[b[p+1]] = true;
+        }
+        for (int h = 0xfd; h > (limit+255) >> 8; --h)
+            if (!used[h]) { page = h << 8; break; }
+    }
 
     bool executable(int p) const { return p >= origin && p < limit; }
 
@@ -65,6 +87,22 @@ struct CodePointers {
     static void setPair(State &s, int hi, int lo, int v) {
         s.r[hi] = v < 0 ? -1 : (v >> 8) & 255;
         s.r[lo] = v < 0 ? -1 : v & 255;
+        unstack(s,hi);
+        if (hi == H) s.cell[0] = -1;     // no longer the value loaded from a cell
+        if (hi == XH) s.cell[1] = -1;
+        if (hi == YH) s.cell[2] = -1;
+    }
+    // The register no longer holds a stack pointer.
+    static void unstack(State &s, int i) {
+        if (i == H || i == L) s.sp[0] = NONE;
+        if (i == XH || i == XL) s.sp[1] = NONE;
+        if (i == YH || i == YL) s.sp[2] = NONE;
+        if (i == D || i == E) s.sp[DESLOT] = NONE;
+    }
+    // The stack byte that slot addresses with displacement d, or -1.
+    static int slot(const State &s, int k, int d) {
+        int i = s.sp[k] - d;
+        return s.sp[k] != NONE && i >= 0 && i < int(s.stack.size()) ? i : -1;
     }
     // HL, IX or IY as register indexes and cell slot.
     static array<int,3> wide(int ixr) {
@@ -73,6 +111,7 @@ struct CodePointers {
     }
     static void setReg(State &s, int i, int v) {
         s.r[i] = v;
+        unstack(s,i);
         if (i == H || i == L) s.cell[0] = -1;
         if (i == XH || i == XL) s.cell[1] = -1;
         if (i == YH || i == YL) s.cell[2] = -1;
@@ -80,6 +119,7 @@ struct CodePointers {
     static void clobber(State &s) {
         s.r.fill(-1);
         s.cell.fill(-1);
+        s.sp.fill(NONE);
         unflag(s);
     }
     static void unflag(State &s) { s.zf = s.sf = s.cf = -1; }
@@ -145,7 +185,8 @@ struct CodePointers {
             // caller's code, as a switch helper does.
             if (exact && s.stack.size() <= slots && abs(v-ret) < abs(v-start)) s.left = true;
             // Returning after a CALL is direct flow, traced with the CALL.
-            if (!code.count(v) && !callRets.count(v)) sinks.insert(v);
+            // After a block move the image at v may not be what runs.
+            if (!code.count(v) && !callRets.count(v) && !s.moved) sinks.insert(v);
             s.pc = v;
             return true;
         };
@@ -174,7 +215,7 @@ struct CodePointers {
         };
         // A byte at a known address, in an exact walk.
         auto peek = [&](const State &s, int a) {
-            if (!exact || a < 0) return -1;
+            if (!exact || a < 0 || s.moved) return -1;
             if (a >= marker && a < marker+256) a = ret + (a-marker);
             auto it = s.mem.find(a);
             if (it != s.mem.end()) return it->second < 0 ? -1 : it->second & 255;
@@ -219,24 +260,36 @@ struct CodePointers {
                 auto [wh, wl, wc] = wide(ixr);
                 static const int r8[] = {B,C,D,E,H,L,-1,A};
                 const int pairHi[] = {B,D,wh}, pairLo[] = {C,E,wl};
+                // (HL) or (IX+d) as a stack byte, or -1.
+                const int disp = ixr < 0 ? 0 : int8_t(b[p+1]);
+                auto mslot = [&]() { return slot(s,wc,disp); };
+                auto mread = [&]() {
+                    int i = mslot();
+                    return i >= 0 ? s.stack[i] : ixr < 0 ? peek(s,pairOf(s,H,L)) : -1;
+                };
+                // A write through (HL) or (IX+d) changes a stack byte or memory.
+                auto mwrite = [&](int v) {
+                    int i = mslot();
+                    if (i >= 0) s.stack[i] = v; else forget(s);
+                };
                 s.pc = next;
                 if (op == 0xed) {
                     int sub = b[p+1], k = (sub >> 4) & 3;
                     int addr = word(b,p+2);
                     unflag(s);
                     if (sub == 0xb1 && exact) {            // CPIR over known bytes
-                        int a = s.r[A], h = pairOf(s,H,L), n = pairOf(s,B,C), z = -1;
+                        int a = s.r[A], h = pairOf(s,H,L), n = pairOf(s,B,C), hit = -1;
                         for (int i = 0; a >= 0 && h >= 0 && n >= 0 && i < 1024; ++i) {
                             int v = peek(s,h);
                             if (v < 0) break;
                             h = (h+1) & 65535;
                             n = (n-1) & 65535;
-                            if (v == a || n == 0) { z = v == a; break; }
+                            if (v == a || n == 0) { hit = v == a; break; }
                         }
-                        if (z >= 0) {
+                        if (hit >= 0) {
                             setPair(s,H,L,h);
                             setPair(s,B,C,n);
-                            s.zf = z;
+                            s.zf = hit;
                         } else {
                             setPair(s,B,C,-1);
                             setPair(s,H,L,-1);
@@ -250,7 +303,7 @@ struct CodePointers {
                     } else if ((sub & 0xcf) == 0x43) {     // LD (nn),rr
                         int v = k == 3 ? -1 : pairOf(s,pairHi[k],pairLo[k]);
                         s.mem[addr] = v;
-                        if (v >= 0) stores[addr].insert(v);
+                        if (v >= 0 && !s.moved) stores[addr].insert(v);
                     } else if (sub == 0x45 || sub == 0x4d) { // RETN, RETI
                         int lo = pop(s), hi = pop(s);
                         if (lo < 0 || hi < 0 || !sink(s,hi << 8 | lo)) break;
@@ -260,6 +313,7 @@ struct CodePointers {
                         setPair(s,H,L,-1);
                     } else if (sub >= 0xa0) {              // block transfers
                         readVia(s,H);
+                        if ((sub & 7) == 0) s.moved = true;  // LDI, LDD, LDIR, LDDR
                         setPair(s,B,C,-1);
                         setPair(s,D,E,-1);
                         setPair(s,H,L,-1);
@@ -278,22 +332,22 @@ struct CodePointers {
                     if (target < 0 || ixr >= 0) readVia(s,wh);
                     unflag(s);
                     if ((sub >> 6) == 1) continue;         // BIT
-                    if (ixr >= 0 || target < 0) forget(s);
-                    else setReg(s,target,-1);
+                    if (ixr >= 0 || target < 0) mwrite(-1);
+                    if (target >= 0) setReg(s,target,-1);
                     continue;
                 }
                 if (x == 1) {                              // LD r,r'
                     if (op == 0x76) break;                 // HALT
                     int dst = r8[y], src = r8[z];
                     if (src < 0) readVia(s,wh);
-                    if (dst < 0) { forget(s); continue; }
+                    if (dst < 0) { mwrite(s.r[src]); continue; }
                     // Without a prefix the H and L forms name H and L.
-                    setReg(s,dst,src >= 0 ? s.r[src] : ixr < 0 ? peek(s,pairOf(s,H,L)) : -1);
+                    setReg(s,dst,src >= 0 ? s.r[src] : mread());
                     continue;
                 }
                 if (x == 2) {                              // ALU A,r
                     if (z == 6) readVia(s,wh);
-                    alu(s,y,z == 7, r8[z] >= 0 ? s.r[r8[z]] : ixr < 0 ? peek(s,pairOf(s,H,L)) : -1,exact);
+                    alu(s,y,z == 7, r8[z] >= 0 ? s.r[r8[z]] : mread(),exact);
                     continue;
                 }
                 if (x == 0) {
@@ -325,6 +379,8 @@ struct CodePointers {
                             int lhs = pairOf(s,wh,wl);
                             int rhs = k == 3 ? -1 : pairOf(s,pairHi[k],pairLo[k]);
                             setPair(s,wh,wl,lhs >= 0 && rhs >= 0 ? (lhs+rhs) & 65535 : -1);
+                            if (k == 3 && lhs >= 0)        // SP+n is a stack byte
+                                s.sp[wc] = int(s.stack.size()) - 1 - (lhs >= 0x8000 ? lhs - 65536 : lhs);
                         }
                         continue;
                     }
@@ -336,13 +392,17 @@ struct CodePointers {
                         } else if (op == 0x22) {           // LD (nn),HL
                             int v = pairOf(s,wh,wl);
                             s.mem[nn] = v;
-                            if (v >= 0) stores[nn].insert(v);
+                            if (v >= 0 && !s.moved) stores[nn].insert(v);
                         } else if (op == 0x0a || op == 0x1a || op == 0x3a) {
                             if (op != 0x3a) readVia(s,op == 0x0a ? B : D);
-                            setReg(s,A,op == 0x3a ? -1 : peek(s,op == 0x0a ? pairOf(s,B,C) : pairOf(s,D,E)));
+                            int i = op == 0x1a ? slot(s,DESLOT,0) : -1;
+                            setReg(s,A,op == 0x3a ? -1 : i >= 0 ? s.stack[i] :
+                                       peek(s,op == 0x0a ? pairOf(s,B,C) : pairOf(s,D,E)));
                         } else if (op == 0x32) {
                             s.mem.erase(nn);
                             s.mem.erase(nn-1);
+                        } else if (op == 0x12 && slot(s,DESLOT,0) >= 0) {
+                            s.stack[slot(s,DESLOT,0)] = s.r[A];   // LD (DE),A on the stack
                         } else forget(s);              // LD (BC),A / LD (DE),A
                         continue;
                     case 3: {
@@ -353,12 +413,15 @@ struct CodePointers {
                             continue;
                         }
                         int v = pairOf(s,pairHi[k],pairLo[k]);
+                        int sl = k == 2 ? wc : k == 1 ? int(DESLOT) : -1;
+                        int at = sl >= 0 ? s.sp[sl] : NONE;
                         setPair(s,pairHi[k],pairLo[k],v < 0 ? -1 : (v + (y & 1 ? -1 : 1)) & 65535);
+                        if (at != NONE) s.sp[sl] = at + (y & 1 ? 1 : -1);  // higher address, lower index
                         continue;
                     }
                     case 4: case 5:                        // INC r, DEC r
                         if (r8[y] < 0) readVia(s,wh);
-                        if (r8[y] < 0 || ixr >= 0) { forget(s); s.zf = s.sf = -1; }
+                        if (r8[y] < 0 || ixr >= 0) { mwrite(-1); s.zf = s.sf = -1; }
                         else if (exact && s.r[r8[y]] >= 0) {
                             int v = (s.r[r8[y]] + (z == 4 ? 1 : -1)) & 255;
                             setReg(s,r8[y],v);
@@ -366,7 +429,8 @@ struct CodePointers {
                         } else { setReg(s,r8[y],-1); s.zf = s.sf = -1; }
                         continue;
                     case 6:                                // LD r,n
-                        if (r8[y] < 0 || ixr >= 0) forget(s);
+                        if (r8[y] < 0) mwrite(b[p + (ixr < 0 ? 1 : 2)]);
+                        else if (ixr >= 0) forget(s);
                         else setReg(s,r8[y],b[p+1]);
                         continue;
                     case 7:
@@ -410,6 +474,7 @@ struct CodePointers {
                     if (y == 3) {                          // EXX
                         for (int i = 0; i < 6; ++i) swap(s.r[B+i],s.r[B2+i]);
                         s.cell[0] = -1;
+                        s.sp[0] = s.sp[DESLOT] = NONE;
                         continue;
                     }
                     if (y == 5) {                          // JP (HL)
@@ -453,6 +518,7 @@ struct CodePointers {
                         swap(s.r[D],s.r[H]);
                         swap(s.r[E],s.r[L]);
                         s.cell[0] = -1;
+                        swap(s.sp[0],s.sp[DESLOT]);
                         continue;
                     }
                     continue;                              // OUT, DI, EI
@@ -534,18 +600,17 @@ struct CodePointers {
         noteWrites();
         Returns &r = sites[{target,ret}];
         r.exact = true;
-        if (limit <= 0xff00) r.targets = walk(target,0xff00,&r,ret);
+        if (page >= 0) r.targets = walk(target,page,&r,ret);
         return r;
     }
 
     // Where a CALL to target returns, relative to its return address.
-    // Nothing is known when the image reaches the marker addresses.
+    // Nothing is known when no marker page is free.
     const Returns &returnsOf(int target) {
         auto it = summaries.find(target);
         if (it != summaries.end()) return it->second;
         Returns &r = summaries[target];
-        const int marker = 0xff00;
-        if (limit <= marker) walk(target,marker,&r);
+        if (page >= 0) walk(target,page,&r);
         return r;
     }
 

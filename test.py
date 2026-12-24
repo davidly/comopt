@@ -259,6 +259,14 @@ end.
         # A helper that jumps through an inline word never returns, so the
         # bytes after its CALL stay data.
         fixture('NORETURN', 'cd0801 e52929d1c9 e15e2356ebe9', 'cd0801 e52929d1c9 e15e2356ebe9')
+        # Data stays data when HL changes after a cell load before JP (HL),
+        # when a jump follows a block move that may relocate code, and when
+        # a helper rewrites a stack slot through an SP-relative pointer.
+        for name, image in [('CELLADD', '210e01 220002 2a0002 19 e9 000000 e52929d1c9'),
+                            ('RELOC', '210f01 e5 110002 010500 edb0 c9 0000 e52929d1c9'),
+                            ('STACKSLOT', '211301 e5 cd0801 c9 210200 39 3600 23 3600 c1 c9 '
+                             'e52929d1c9')]:
+            fixture(name, image, image)
         fixture('LOAD', 'e5 2a 8031 eb e1 c9', 'ed5b 8031 0000 c9')
         # Branch into the window, data after a return, and live DE block rewrites.
         for name, image in [('TARGET', 'ca0401 e5 210100 d1 c9'),

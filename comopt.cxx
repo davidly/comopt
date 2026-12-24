@@ -560,7 +560,8 @@ Lines disassemble(const string &image) {
                 const auto *rp = &pointers.returnsOf(ins.target);
                 if (rp->unknown)
                     rp = &pointers.returnsAt(ins.target,next);
-                else if (rp->offsets.empty() && rp->consumed) {
+                else if ((rp->offsets.empty() && rp->consumed) ||
+                         (rp->offsets.size() > 1 && !rp->offsets.count(0))) {
                     // Use an exact walk only when it finds where the CALL returns.
                     const auto &e = pointers.returnsAt(ins.target,next);
                     if (!e.unknown && !e.offsets.empty()) rp = &e;
