@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Build local Turbo Pascal examples, round-trip, and compare emulated results."""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parent
+COMPILERS = Path.home() / 'github/cpm_compilers'
+
+
+def run(*args):
+    p = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, timeout=60)
+    if p.returncode:
+        raise RuntimeError(f'{args}: {p.stdout.decode(errors="replace")}')
+    return p.stdout
+
+
+def execute(path, name, *options, args=()):
+    output = run('ntvcm', '-c', '-p', *options, path, *args)
+    result, sep, stats = output.partition(b'\nelapsed milliseconds:')
+    if not sep:
+        raise RuntimeError(output)
+    if name == 'TTT':
+        result = re.sub(rb'elapsed time: [0-9:.]+\r?\n', b'', result)
+        result = re.sub(rb'runtime in ms: +[0-9]+\r?\n', b'', result)
+    cycles = re.search(rb'Z80\s+cycles:\s*([0-9,]+)', stats)
+    return result, int(cycles[1].replace(b',', b''))
+
+
+def compile_pascal(name):
+    # TurboCL expects CRLF. The samples in the repository mix LF and CRLF.
+    src = Path(name + '.PAS')
+    src.write_bytes(src.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
+    log = run('ntvcm', '-c', 'TURBOCL.COM', src)
+    binary = Path(name + '.COM')
+    if not binary.exists():
+        raise RuntimeError(log)
+    return binary
+
+
+def check(name, version):
+    binary = compile_pascal(name)
+    run(ROOT / 'optimize.sh', binary, name)
+    original = binary.read_bytes()
+    out = Path(name)
+    assert (out/'BASE.COM').read_bytes() == original
+    optimized = (out/'FAST.COM').read_bytes()
+    assert len(optimized) == len(original)
+    entry = int.from_bytes(original[1:3], 'little') - 0x100
+    assert optimized[:entry] == original[:entry]
+    listing = (out/'BASE.MAC').read_text()
+    assert f'Turbo Pascal {version} application' in listing
+    if name == 'SIEVE':
+        assert 'db 011h,063h,06Fh,075h,06Eh,074h' in listing
+    before, c1 = execute(binary, name)
+    after, c2 = execute(out/'FAST.COM', name)
+    if name == 'ARITH':
+        assert before.count(b'\n') == 400, before[:100]
+    assert before and before == after, (name, before, after)
+    assert c2 < c1, (name, c1, c2)
+    fast = Path(name+'2')
+    run(ROOT / 'optimize.sh', '-O2', binary, fast)
+    new = (fast/'FAST.COM').read_bytes()
+    result, c3 = execute(fast/'FAST.COM', name)
+    assert before == result, (name, before[:100], result[:100])
+    if name == 'BOUND':
+        listing = (fast/'FAST.MAC').read_text()
+        assert listing.count('increment and compare') == 2
+        assert 'indexed zero test' in listing and 'constant word comparison' in listing
+    if name == 'TTT':
+        assert b'6493' in result and c3 < 0.8*c1
+        assert execute(binary, name, args=('3',))[0] == execute(fast/'FAST.COM', name, args=('3',))[0]
+    assert c3 <= c2, (name, c2, c3)
+    assert new[:3] == original[:3]
+    if len(new) > len(original):
+        offset = entry + (13 if version == 3 else 16)
+        assert int.from_bytes(new[offset:offset+2], 'little') == len(new)+256
+    print(f'TP{version} {name:6} {c1:12,} -> {c2:12,} -> {c3:12,} cycles  '
+          f'{1-c3/c1:7.3%} saved  +{len(new)-len(original)} bytes')
+
+
+def reject_unsafe_inputs():
+    def rejected(args, message):
+        p = subprocess.run([ROOT/'comopt', *args], capture_output=True)
+        assert p.returncode != 0 and message in p.stderr, (args, p.stderr)
+
+    rejected(['-O2', 'COPY.COM', 'NO.MAC'], b'fresh comopt listing')
+    image = bytearray(Path('E.COM').read_bytes())
+    entry = int.from_bytes(image[1:3], 'little') - 256
+    # The TP3 startup has LD HL,heap followed by LD DE,stack.
+    image[entry+16:entry+18] = (len(image)+256+1024).to_bytes(2, 'little')
+    Path('TIGHT.COM').write_bytes(image)
+    run(ROOT/'comopt', 'TIGHT.COM', 'TIGHT.MAC')
+    rejected(['-O2', 'TIGHT.MAC', 'NO.MAC'], b'insufficient space')
+    image[entry+13:entry+15] = b'\0\0'
+    Path('BAD.COM').write_bytes(image)
+    rejected(['BAD.COM', 'NO.MAC'], b'code limit')
+
+
+def fixture(name, image, expected, *args):
+    binary = Path(name + '.COM')
+    binary.write_bytes(bytes.fromhex(image))
+    run(ROOT / 'optimize.sh', *args, binary, name)
+    assert (Path(name)/'FAST.COM').read_bytes() == bytes.fromhex(expected), name
+
+
+def main():
+    run(ROOT / 'm.sh')
+    with TemporaryDirectory() as d:
+        os.chdir(d)
+        # Reduced examples from the compiler audit. The original dead
+        # register writes are actually inline operands or patch locations.
+        for name, image in [
+            ('token', '01ffff 03 cd0a01 28 18f9 e15e23e5cd0500c9'),
+            ('janus', 'cd0901 040003 32bb01 e34e2346235e23e3c9'),
+            ('draco', '2a0600 f9 210000 2323 220500 cd0000 c9'),
+            ('vector', '220701 ca0601 c30901 3e11 c9'),
+            ('rstarg', 'ff 1b 110400 c9'),
+        ]:
+            fixture(name, image, image, '-O2')
+        for version in (1, 2, 3):
+            tp = Path(os.environ.get(f'TP{version}_DIR',
+                                     COMPILERS / f'borland turbo pascal v{version}'))
+            work = Path(d) / str(version)
+            work.mkdir()
+            os.chdir(work)
+            msg = 'TURBOMSG.OVR' if version == 1 else 'TURBO.MSG'
+            for src in [tp/'TURBOCL.COM', tp/msg, *tp.glob('*.PAS')]:
+                shutil.copyfile(src, src.name)
+            # Force runtime expressions with signed operands, both sides of
+            # the byte division cutoff, and remainders requiring a ninth bit.
+            values = ['-32767-1', -32767, -257, -128, -1, 0, 1, 2, 127, 128, 129,
+                      199, 254, 255, 256, 257, 511, 16383, 32512, 32767]
+            init = ''.join(f'  v[{i}] := {x};\n' for i, x in enumerate(values))
+            Path('ARITH.PAS').write_text(f'''program Arith;
+var v: array[0..{len(values)-1}] of integer;
+    i,j,a,b: integer;
+begin
+{init}
+    for i := 0 to {len(values)-1} do
+        for j := 0 to {len(values)-1} do begin
+            a := v[i]; b := v[j];
+            write(a*b, a<b, a>b, a<=b, a>=b);
+            if b <> 0 then write(a div b, a mod b);
+            writeln
+        end
+end.
+''')
+            # Signed counters, the 255/256 boundary and indexed word comparisons.
+            Path('BOUND.PAS').write_text('''program Bound;
+var a: array[0..3] of integer;
+    i,j,k: integer;
+begin
+    a[0] := -1; a[1] := 0; a[2] := 256; a[3] := -32767-1;
+    i := -3;
+    repeat
+        j := i + 3;
+        if j <= 3 then begin
+            if a[j] = 0 then write('Z');
+            if a[j] = a[2] then write('E')
+        end;
+        write(i, ' ');
+        i := i + 1
+    until i > 8;
+    writeln(i);
+    k := 254;
+    repeat
+        write(k, ' ');
+        k := k + 1
+    until k > 255;
+    writeln(k)
+end.
+''')
+            for name in ['ARITH', 'BOUND', 'SIEVE', 'TTT', 'E', 'MMI', 'MM', 'FLOAT']:
+                check(name, version)
+        fixture('FWD', '220030 ed4b0030 c9', '220030 444d0000 c9', '-O2')
+        fixture('BACK', '220030 2a0030 23 220030 18f7 c9',
+                '220030 2a0030 23 220030 18fa c9', '-O2')
+        fixture('CARRY', '220030 210100 ed5b0030 19 220030 c30301 c9',
+                '220030 eb210100c30a01 19 220030 c30301 c9', '-O2')
+        # An extra entry bypassing the store invalidates forwarding.
+        other = 'c20601 220030 210100 ed5b0030 19 220030 c30601 c9'
+        fixture('OTHER', other, other, '-O2')
+        # Counted copies preserve the last byte in A and the final DEC flags.
+        fixture('TWOCOPY',
+                '110707 7b 320028 010030 210020 7e02 03231d' +
+                'c20d01 210030 7e02032315 c21801 c9',
+                '3e07 320028 110030 210020 010700 edb0 210030 0e07 edb0 424b 110001 15 2b7e23 c9',
+                '-O2')
+        fixture('COPY', 'e5 29 29 d1 c9', '54 5d 29 29 c9')
+        fixture('LOAD', 'e5 2a 8031 eb e1 c9', 'ed5b 8031 0000 c9')
+        # Branch into the window, data after a return, and live DE block rewrites.
+        for name, image in [('TARGET', 'ca0401 e5 210100 d1 c9'),
+                            ('DATA', 'c9 e5 d1'), ('LIVE', 'e5 19 d1 c9'),
+                            ('SHORT', 'dd 21 01'), ('OVERLAP', 'ca0401 210000 c9'),
+                            ('INDEX', 'dd21 0012 fdcb ff46 edb0 20f4 c9')]:
+            fixture(name, image, image)
+        # P1.COM passes -12 inline. F4 FF DD looks like CALL P,DDFF,
+        # exposing a false PUSH HL / POP DE at the end of PUSH IX / POP DE.
+        frame = 'cd0901 f4ff dde5 d1 c9 e1fde5dde5dd210000dd395e235623eb39f9ebe9'
+        fixture('FRAME', frame, frame, '-O2')
+        # Backward liveness can remove the INC even across a memory read,
+        # but must retain it when H survives or HL addresses the read.
+        fixture('DEAD', '23 3a0020 210100 c9', '00 3a0020 210100 c9', '-O2')
+        # The following CP replaces the live flags from arithmetic.
+        fixture('WRAP', '21ffff 23 c9', '210000 c9 00', '-O2')
+        fixture('CONST', '210100 29 b7 c9', '210200 b7 c9 00', '-O2')
+        fixture('BYTE', '3eff c602 fe01 c9', '3e01 fe01 c9 0000', '-O2')
+        fixture('ALIAS', '210102 2e03 23 c9', '210402 c9 000000', '-O2')
+        fixture('DUP', '010200 110200 50 59 c9','010200 110200 c9 0000','-O2')
+        # A fold cannot rely on flags being dead at a block exit, or on
+        # earlier values across labels, calls, stack loads or unknown ops.
+        for name, image in [('LIVEF', '21ffff 29 c9'),
+                            ('HIGH', '23 2e01 c9'),
+                            ('ADDR', '23 7e 210000 c9'),
+                            ('JOIN', 'ca0601 210100 23 c9'),
+                            ('CALL', '210100 cd0500 23 c9'),
+                            ('POP', '210100 e1 23 c9'),
+                            ('UNKNOWN', '210100 e3 23 c9'),
+                            ('COST', '010100 010200 cd0500 c9')]:
+            fixture(name, image, image, '-O2')
+        fixture('LEAF', 'cd0401 c9 210100 c9', '210100 c9 210100 c9', '-O2')
+        fixture('CHAIN', 'c30301 c30601 210100 c9', 'c30601 c30601 210100 c9', '-O2')
+        fixture('UPDATE', 'e5 7e 23 66 6f 23 eb e1 73 23 72 c9',
+                '7e 5f 23 56 13 2b 73 23 72 0000 c9', '-O2')
+        # A branch into an update, live A after a shift, or a second loop
+        # entry must prevent the corresponding multi-instruction rewrite.
+        for name, image in [('ENTRY', 'ca0501 e5 7e 23 66 6f 23 eb e1 73 23 72 c9'),
+                            ('FLAGS', '0610 b7 7e 8f 77 23 05 c20301 c9'),
+                            ('BRANCH', 'ca0601 0610 b7 7e 8f 77 23 05 c20601 af c9')]:
+            fixture(name, image, image, '-O2')
+        reject_unsafe_inputs()
+        print('Round-trip, runtime, output and peephole checks passed.')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    finally:
+        os.chdir(ROOT)

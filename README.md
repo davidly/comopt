@@ -1,0 +1,393 @@
+# comopt
+
+Convert a CP/M-80 COM image into Z80 source for Microsoft M80, then run a
+peephole pass on that listing. The generic pass works from Z80 instruction
+patterns. Turbo Pascal 1.00, 2.00A and 3.01A have a separate runtime pass.
+
+## Build and run
+
+On Linux, use a C++17 compiler and put ntvcm on PATH. The C++ program itself
+has no emulator dependency. The full build uses M80.COM and L80.COM in
+`~/github/cpm_compilers/m80`. Set M80_DIR to override that directory.
+
+```sh
+cd ~/github/comopt
+./m.sh
+./optimize.sh path/to/PROGRAM.COM out-program
+./optimize.sh -O2 path/to/PROGRAM.COM out-speed
+ntvcm -c -p out-speed/FAST.COM
+```
+
+Choose a new output directory. The script invokes the assembler and linker in
+a scratch directory. It compares BASE.COM with the input byte for byte before
+optimizing. It discards only the extra disk record padding L80 appends to
+partial records. The script leaves the original untouched and does not run
+the input or output. The two MAC files contain the original and optimized
+source. FAST.COM is the linked result. The default preserves file size and
+recognized Pascal runtime bytes. The -O2 mode keeps generic images the
+same size and can expand recognized Pascal images.
+
+For listings alone, run the two stages directly.
+
+```sh
+./comopt PROGRAM.COM BASE.MAC
+./comopt -O BASE.MAC FAST.MAC
+./comopt -O2 BASE.MAC SPEED.MAC
+```
+
+The optimizer reads comopt's own annotated source format. Keep the comments
+and labels intact. This is not a general parser for handwritten macros.
+
+## How it works
+
+The decoder begins at 0100h, follows direct calls and branches, and marks
+targets with labels. It uses DB for data, unreachable bytes, truncated or
+unsupported instructions, and encodings that M80 would otherwise change.
+For Pascal, the startup sequence supplies the application limit. String
+output calls take a length-prefixed literal at the return address. The
+decoder recognizes these addresses in the local distributions.
+
+| Compiler | Entry | Initialization | Write literal |
+|---|---|---|---|
+| 1.00 | 1D76h | 0485h | 1940h |
+| 2.00A | 1FC9h | 04B2h | 1981h |
+| 3.01A | 20E3h | 04D5h | 17BBh |
+
+Other images can use generic Z80 decoding. A matching Pascal signature
+with malformed startup instructions or a bad code limit is rejected.
+
+## Default optimization
+
+A typical Turbo Pascal expression saves HL, computes a value in HL, then
+pops the old value into DE. When the intervening instructions leave DE
+alone and do not access the stack, two register moves replace PUSH and POP,
+saving 13 Z80 T-states. The same rule works for BC. A second rule loads DE
+directly when HL is saved, loaded, exchanged, and restored. It fills any
+unused bytes with NOPs. Labels and data end a matching window. The comment
+above each replacement gives its original address and instructions.
+
+These passes target speed. Image length and the addresses outside each
+replacement stay fixed. They assume ordinary compiler stack usage, including
+that popped stack storage is dead and the calculation does not alias it.
+Static tracing can miss indirect entries or mistake embedded data for code.
+Self-modifying programs, other runtime versions, timing-sensitive code and
+code observing the refresh register need individual review. A successful
+round trip checks the original listing. Test optimized programs separately.
+
+## Basic-block optimization (-O2)
+
+After the other passes, `block.hxx` scans the remaining annotated instructions
+in generic COMs and Pascal application code. It tracks constants forward in
+A, B, C, D, E, H and L, including the overlapping 16-bit pairs. A backward
+scan checks which values are still needed. Partial flag updates conservatively
+read F. A label, control transfer, unknown instruction or earlier rewrite
+ends the analysis with every register live.
+
+The pass folds constant arithmetic, drops redundant loads and removes dead
+register writes. For example, loading FFFFh into HL and incrementing HL
+before RET becomes a load of zero, RET and one unreachable NOP. Memory
+accesses and stack operations keep their original addresses. The pass
+requires a net cycle saving after accounting for reachable padding.
+Search FAST.MAC for `; block` to find the rewritten ranges.
+
+## Benchmarking all compilers
+
+On Linux or WSL, build comopt and run the benchmark driver from the
+sibling cpm_compilers checkout.
+
+```sh
+./m.sh
+cd ../cpm_compilers
+python3 perfrun.py --comopt -j 8
+```
+
+Use `-b ttt` for one benchmark or `-k` to retain logs. The driver runs
+optimize.sh -O2 on generated standalone COMs in temporary directories.
+It records the optimized TTT size and checks the usual expected results.
+Other rows still run and are marked unoptimized in the notes. A failed
+optimization is a failed benchmark. The output goes to perfrun_comopt.csv,
+leaving perfrun_results.csv intact. Set COMOPT_DIR for a different checkout.
+
+## Generic optimization (-O2)
+
+For an ordinary COM, comopt uses the instructions and branch targets in
+the listing. There is no compiler selection flag or table of C runtime
+addresses. Each replacement occupies its original byte range. This avoids
+assuming that the program has spare memory after its last byte.
+
+* Redirect chains of direct jumps, replace jumps to returns and inline
+  small leaf routines that use only registers.
+* Simplify word updates, comparisons and redundant conditional returns.
+* Recognize restoring division and shift-and-add multiplication loops.
+  The replacement multiplier stops when all remaining multiplier bits
+  are zero. Large multipliers can take longer.
+* Fold Small-C and Q/C division helper calls into a 39-byte trial loop.
+  The 37-byte MESCC variant uses a shorter test. Both skip the first
+  eight trials when the high dividend byte is known to be smaller than
+  the divisor magnitude. The original signed wrappers remain in place.
+* Shift register pairs directly in the Small-C multiplication loop.
+  For the Whitesmith stack-based routine, keep both operands and the
+  product in registers until the final writeback.
+* In BDS C, normalize small divisors a byte at a time, replace calls
+  to the unsigned comparison helper with trial subtraction, and use
+  paired Z80 shifts in multiplication. The comparison target is matched
+  by its instructions because its location differs between versions.
+* Keep Whitesmith division operands in registers and reconstruct the
+  caller's stack results. This requires matching the known direct callers
+  that discard scratch registers.
+* SuperSoft C and Digital Research Pascal/MT add a negated divisor.
+  Test the high dividend byte before entering the loop to skip eight
+  iterations when possible. Pascal/MT also accepts a wider dividend,
+  so its loop handles a shifted-out bit explicitly.
+* Combine byte shifts in pairs when the accumulator and changed flags
+  are overwritten before use. Skip repeated indexed loads on a taken
+  branch when a matched comparison preserves their values.
+
+The output targets a Z80. Even when the input uses only 8080 instructions,
+-O2 can introduce Z80 instructions. As with any static pass, an indirect
+entry into a rewritten sequence, a patchable jump vector, a memory-mapped
+device or inline data that resembles instructions can invalidate a match.
+Use the original program as a reference and test the inputs you care about.
+
+### Floating point, dispatch and procedure calls
+
+* Manx floating multiplication shifts a 128-bit buffer. When the next
+  multiplier byte is zero, one overlapping LDDR copy replaces eight
+  full shifts. Nonzero bytes still use individual bits. Savings depend
+  on the multiplier. Dense values can incur extra byte-test overhead.
+* Whitesmith floating multiplication uses RR and RL directly on memory
+  with three-byte and two-byte loop bodies. Whitesmith Pascal's subscript
+  check builds its frame inline and uses adjacent stack arguments. Its
+  original error code and both error paths remain in place.
+* Pascal/MT dispatches through a table of 256 addresses. The decoder checks
+  the dispatcher and three groups of 64 repeated table entries before
+  following the corresponding handlers. Each handler can reuse the zero
+  high byte of BC and return directly to the saved instruction pointer.
+  The table and bytecode remain untouched.
+
+The C tests check 256 full-width Manx products per release against Python
+integers. The slow compiler tests compare the raw bytes of 225 Whitesmith
+double products and probe valid and invalid Pascal array indices. They
+also check that Pascal/MT's dispatch table remains byte-identical.
+
+### Manx Aztec C 1.06D
+
+These measurements compare ntvcm Z80 cycles before and after -O2.
+Timing code in TTT can change the exact count slightly.
+
+| Benchmark | Original cycles | Optimized cycles | Saved |
+|---|---:|---:|---:|
+| MMI | 42,015,757 | 20,349,132 | 51.6% |
+| E | 118,679,059 | 84,705,150 | 28.6% |
+| MM | 437,347,613 | 132,314,031 | 69.7% |
+| TM | 1,126,507,997 | 1,073,790,276 | 4.7% |
+| SIEVE | 128,594,334 | 124,622,320 | 3.1% |
+| TTT | 21,567,378 | 21,157,608 | 1.9% |
+
+HI-TECH C 3.09 SIEVE used 9.2% fewer cycles. Several other HI-TECH,
+BDS C and Eco-C benchmarks changed by less than 1%. A valid listing
+may contain no useful optimization opportunities.
+
+## Turbo Pascal optimization (-O2)
+
+For recognized Pascal images, -O2 adds the default
+peepholes and matches the original instructions before redirecting
+specific runtime loops or application calls to appended Z80 routines.
+
+* Integer multiplication shifts the multiplier in A and unrolls both bytes.
+* DIV and MOD share an eight-bit path when the divisor and quotient fit
+  in one byte. Larger magnitudes use four division steps per iteration.
+  Turbo still handles signs and division by zero.
+* Real multiplication unrolls eight mantissa shifts at a time.
+* Signed relational operators inline the comparison in the Boolean wrapper.
+* Constant word subscripts fold into direct loads before equality tests.
+  Indexed zero tests use subtraction with borrow to form the Boolean.
+* Increment-and-compare loops use an 8-bit comparison when the incremented
+  counter is nonnegative and strictly below a byte-sized bound. The full
+  signed comparison handles all other cases.
+* Fixed-size recursive frame copies of 8 64 bytes use an unrolled sequence
+  of LDI instructions, retaining the runtime's heap check and error path.
+
+The original code addresses stay fixed. The startup heap pointer moves
+past the new code. The pass checks the static stack boundary with a 1 KiB
+margin. Programs using dynamic allocation, recursion, custom memory layouts
+or overlays may still run out of room. The heap cost also includes the
+original image's final record padding. Use the default for tight programs.
+
+Measured reductions in ntvcm Z80 cycles against the original COM images
+span all three compiler versions. The size column shows file growth.
+
+| Program | Cycles saved | Extra bytes |
+|---|---:|---:|
+| SIEVE | 16.5% | 23 |
+| TTT | 8.9–9.1% | 234 |
+| E | 55.1–55.6% | 284 |
+| MMI | 20.9% | 305 |
+| MM | 20.2% | 245 |
+| FLOAT | 12.6–12.9% | 144–245 |
+
+## Regression tests
+
+```sh
+python3 -B ctest.py
+python3 test.py
+```
+
+The C suite builds the benchmarks in temporary copies of Manx Aztec C
+1.05, 1.06B and 1.06D, BDS C 1.60, HI-TECH C 3.09 and Eco-C 3.43. It
+compares linked bytes before optimization, file sizes and program output,
+ignoring elapsed times. A separate 1.06D test checks 324 signed input pairs.
+
+The Pascal suite uses TURBOCL.COM in temporary directories. Set TP1_DIR,
+TP2_DIR or TP3_DIR to override the corresponding compiler directory
+under ~/github/cpm_compilers. It checks both modes on the six benchmarks
+and on 400 signed operand pairs for each compiler. BOUND checks negative
+counters, the 255/256 boundary and array comparisons. It compares the
+original listing's linked bytes, runtime bytes in default mode, output
+(excluding TTT's elapsed time), and emulated Z80 cycles. Fixtures also
+cover branch targets, overlapping instructions, data, indexing, stack
+transfers, malformed images and insufficient space.
+
+## Optimizing the build tools
+
+Run `python3 -B tooltest.py` to measure the tools themselves. Run each
+test script separately because each rebuilds comopt. The test optimizes
+temporary copies with `-O2`, builds the same sources with both toolchains,
+and compares console output and nonempty files byte for byte. It checks
+ASM, LST, O, SYM and COM for Manx, CRL, SYM and COM for BDS, and the
+final COM for HI-TECH. The HI-TECH driver can return success after a
+compiler error, so the test removes stale outputs before each build.
+
+On SIEVE, E, TTT, MMI, MM and TM, Manx 1.06D saved 1.555% of total
+emulated Z80 cycles with CC and 1.493% with CZ. AS alone saved 2.33%
+and 2.36% of its own cycles respectively. HI-TECH 3.09 saved 0.020%.
+BDS 1.60 saved 324 cycles across five builds (MM omitted).
+
+Keep the original tools. This sample cannot establish equivalence on
+arbitrary inputs. Inline parameters can look like code. For example,
+HI-TECH P1.COM passes a frame size after a call. The disassembler now
+recognizes the specific helper and skips its two-byte parameter.
+Other calling conventions and embedded runtimes still require review.
+
+## Benchmarks selected from images/table.xlsx
+
+Run `python3 -B slowtest.py` to build and compare 62 applications from
+17 compilers. It uses temporary copies and corrects FORTRAN comment
+markers in the SuperSoft sample. It also checks the S-BASIC multiply
+routine against 144 products, including zero and high-bit operands.
+The suite also calls the original and optimized arithmetic helpers
+directly with 361 operand pairs, or 342 for routines requiring a nonzero
+divisor. It compares returned registers and flags. The Whitesmith tests
+exercise the separate quotient and remainder wrappers. Pascal/MT tests
+cover both the ordinary dividend and an entry with a nonzero high word.
+
+The table shows the percentage of emulated Z80 cycles saved by `-O2`
+relative to the original COM. All optimized images retained their size.
+
+| Compiler | SIEVE | E | MMI | TTT |
+|---|---:|---:|---:|---:|
+| G. Ohnysty S-BASIC 5.4b | 15.06% | 15.54% | 31.41% | 6.50% |
+| SuperSoft Ada 1.20a | 9.09% | 3.41% | 6.28% | 8.66% |
+| Small-C 1.2 | 7.53% | 48.15% | 12.37% | 4.00% |
+| Small-C 2.7 | 13.59% | 52.11% | 16.29% | 0.56% |
+| Q/C 1.0 | 13.66% | 50.86% | 13.02% | 5.37% |
+
+The optimizer matches instructions rather than compiler names. It can
+terminate multiplication when the remaining multiplier becomes zero,
+move a linked-list loop test to the bottom, and inline a word fetch
+when a neighboring instruction frees enough space. Multiplication gains
+depend on the operands. Full-width multipliers can cost more cycles.
+The optimized multiply uses Z80 shifts even on an 8080 input.
+
+SIEVE saved at most 0.17% on Nevada FORTRAN 3, Oxford Pascal 2.1,
+Clive Partridge BCPL, SuperSoft FORTRAN 3.2 and MESCC 1.24.
+
+## Auditing the tools used by perfrun
+
+Run `python3 -B toolaudit.py -j 6` on Linux with sibling checkouts of
+`ntvcm` and `cpm_compilers` and the normal perfrun prerequisites. Use
+`--keep` to retain the scratch directory for debugging. The script builds
+a private instrumented ntvcm, traces launches and COM reads, runs
+`optimize.sh -O2` once per distinct input, and repeats the same benchmarks
+with accepted replacements in temporary copies. A rejected image stays
+original. Source toolchains are left alone.
+
+`out/tool-audit/tools.csv` records emulated cycles for completed launches.
+A driver includes any stages it loads in the same emulator. Read-only
+entries may be overlays or runtime data and have no separate timing.
+Unfinished invocations (including the first System/z BZ pass) are
+counted separately. Generated benchmark execution is excluded.
+
+`out/tool-audit/cases.csv` compares perfrun validation, program output
+apart from timing, trace order and hashes of benchmark-named artifacts.
+The runtime status means every changed byte matches an edit in a tool, either at the same offset or within a matching
+relocated span. Review these separately, since a copied runtime changes
+the generated executable. Other differences or failures give a nonzero
+exit status. A passing run covers the tested inputs only. Inline operands,
+overlays and self-modification can still defeat static decoding.
+
+The 105-row audit found 224 distinct tool images. Before the decoder
+fixes, 75 of 495 cases failed. Afterward all passed, with 15 runtime
+differences across BLS Pascal, Nevada FORTRAN and SuperSoft FORTRAN.
+Three Turbo Pascal compiler images failed the startup check and were
+left unchanged. The largest measured cycle reductions were 18.91% for
+SuperSoft C 1.1.25 C2.COM and 17.59% for its CC.COM.
+
+## Second pass over unchanged applications
+
+Of the 124 applications still tied at perfrun's millisecond resolution,
+19 improved across seven toolchains. The largest reductions were 9.35%
+for HI-TECH C 3.09 E and 6.59% for Oxford Pascal E. The full comparison
+now has 266 faster applications and 105 ties. The local report in
+`out/unchanged-pass2.csv` includes original, previous and new cycle counts.
+Cycle counts cover the full execution, while TTT times are per iteration.
+
+The new rules keep a quotient in registers, shorten Booth multiplication
+loops, and reuse a stored word when a matching reload can be bypassed.
+The Pascal interpreter's adjacent integer helpers are identified by their
+code and branch destinations. Programs that load an interpreter or overlay
+at runtime can spend most of their cycles outside the COM image.
+
+Run `python3 slowtest.py` to check the arithmetic against linked FTL,
+HI-TECH and Oxford routines. The probes compare register dumps, with
+bounded inputs for Pascal routines that trap arithmetic overflow.
+`python3 test.py` also exercises the loop and reload rules, including a
+second entry that bypasses the store.
+
+## Third pass over unchanged applications
+
+Twenty of the remaining 105 ties improved across ten compiler versions.
+The full comparison now has 286 faster runs, 85 unchanged and no slower
+runs at perfrun resolution. The local file `out/unchanged-pass3.csv`
+records the 105 comparisons, including cycle counts before and after.
+
+The largest reductions were 29.65% for SuperSoft Ada 2.10 E and 16.96%
+for Q/C 3.1a E. The Ada loop keeps the divisor and iteration count in
+registers. Q/C skips eight empty trials for a byte-sized dividend while
+retaining the original zero-remainder test. Other rules shorten packed
+decimal shifts, replace counted copies with LDIR and reuse a tested
+array address. These rules target Z80 execution.
+
+All changed applications ran with matching normalized output. In the
+compiler audit the Nevada FORTRAN loader now passes 32 changed runtime
+bytes into each generated program. The output comparison still flags
+these files for review.
+
+## Fourth pass over unchanged applications
+
+Fifteen of the 85 previous ties improved at millisecond resolution.
+Seven more used fewer cycles without changing the displayed time. The
+full comparison now has 301 faster runs and 70 ties. See the local
+`out/unchanged-pass4.csv` for paired times and cycle counts.
+
+The Van Valzah Pascal routines now count repeated additions in groups
+of 256, reducing integer matrix time by 22.12%. The BCPL and FORTRAN
+shifts keep relative branches so the loops can be copied to a new
+address. The Pro Pascal multiplier is discovered indirectly only in
+application images with a zero-filled startup area. The compiler stages
+check their own images and must remain unchanged.
+
+The compiler audit found 24 output files with embedded runtime edits
+across five toolchains. Arnor BCPL contains multiple copies of its loop.
+The audit reports a matching span, which may not be unique. The slow
+tests also relocate the optimized loop before checking its registers.
