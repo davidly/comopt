@@ -447,3 +447,57 @@ in place. Mix C and Microsoft COBOL overwrite their own images at run
 time, so tracing their hot addresses statically corrupts the programs.
 BLS Pascal, COBOL and BASCOM spend most cycles in runtimes loaded
 outside the COM image.
+
+## Finding code behind indirect jumps
+
+Direct tracing misses code that is reached only through `JP (HL)`,
+`JP (IX)`, `JP (IY)` or a `RET` to a pushed address. It also misdecodes
+inline data that follows a CALL to a runtime helper. `pointers.hxx`
+finds both by executing decoded code symbolically. Registers, the stack
+and 16-bit memory cells hold known or unknown values, and both sides of
+every branch are followed within a step budget. It replaces the earlier
+rule that followed only a procedure address passed in DE.
+
+* **Pointer walks** start at each decoded `LD rr,nn` whose constant is
+  an undecoded image address, and at each `LD HL,(nn)`. An address
+  becomes code only when a walk jumps or returns to it, or when it is
+  stored in a cell that some walk loads and jumps through. `LD SP`
+  starts a fresh stack, so a continuation pushed after it is still
+  followed. This finds SuperSoft Ada's continuation in BC, Arnor BCPL's
+  `LD SP,HL` startup, Draco's jump cell, and the `LD HL,main` /
+  `PUSH HL` / `RET` startup of Pro Pascal and Microsoft FORTRAN.
+* **Return summaries** walk each CALL target with a marker return
+  address. They record every offset from the marker that a path returns
+  to, so a helper that always returns past N inline bytes keeps them as
+  data, and tracing resumes after them.
+* **Exact walks** handle helpers whose return depends on the inline
+  bytes. When a summary takes its return address, reads through it and
+  then jumps somewhere unknown, the decoder walks the helper again for
+  that one call site. Reads through the return address come from the
+  bytes after the CALL, and reads through other known pointers come
+  from the image, except for bytes that decoded code stores to. Flags
+  are tracked, so known conditions pick one branch. This decodes Pascal/MT
+  and Pascal MT+ (an index byte selects a handler that skips a
+  variable number of bytes), Modula-2 (a zero-terminated string scanned
+  with CPIR), and Manx and Q/C switch tables (case targets become code).
+* A helper that reads the bytes after its CALL and never returns to
+  them, as for an inline string, stops tracing at the CALL. The walks
+  themselves step over such helpers to their single known return, so
+  an unresolved inline byte never becomes a code address.
+
+Discovery runs after direct tracing and repeats up to 16 rounds, since
+new code can expose new constants. It is skipped for Turbo Pascal,
+whose layout is known. `python3 test.py` covers an index dispatch, an
+inline string, a fresh-stack continuation, a jump cell, a helper that
+never returns and a DE change that redirects the jump.
+
+To measure coverage, every benchmark build in perfrun was profiled with
+ntvcm and each executed address checked against the listings. With the
+committed decoder, image bytes left as data took 6351 benchmark-percent
+of cycles (the sum over benchmarks of the share of cycles spent in
+undecoded image bytes). With these walks, that falls to 4574. 99
+benchmarks improve and none gets worse. For example, Pro Pascal,
+Microsoft FORTRAN and SuperSoft Ada SIEVE go from fully undecoded to
+fully decoded, and Arnor BCPL SIEVE to 1.5% undecoded. Executed addresses that land inside a
+decoded instruction, a sign of misdecoded data, fell from 71 benchmarks
+to 26.

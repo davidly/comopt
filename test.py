@@ -233,14 +233,32 @@ end.
                 'cd0a01 3412 545d2929c9 e34e234623e3c9')
         # A procedure address passed in DE and entered with JP (HL) is code,
         # also through a nested CALL and EX (SP),HL. A helper that changes
-        # DE, or jumps through an unrelated HL, proves nothing.
+        # DE first jumps elsewhere, and an unrelated HL proves nothing.
         fixture('DEJUMP', '110701 cd0c01 c9 e52929d1c9 ebe9',
                 '110701 cd0c01 c9 545d2929c9 ebe9')
         fixture('NESTED', '110701 cd0d01 c9 e52929d1c9 c9 e5d5cd0c01e3eb21000039ebe9',
                 '110701 cd0d01 c9 545d2929c9 c9 e5d5cd0c01e3eb21000039ebe9')
-        for name, image in [('DECHANGE', '110701 cd0c01 c9 e52929d1c9 eb13e9'),
+        for name, image in [('DECHANGE', '110701 cd0c01 c9 e52929d1c9 13ebe9'),
                             ('HLJUMP', '110701 cd0c01 c9 e52929d1c9 e9')]:
             fixture(name, image, image)
+        # Each CALL to a helper that dispatches on an inline index byte
+        # resumes where the selected handler returns.
+        fixture('DISPATCH', 'cd0e01 00 cd0e01 02ff e52929d1c9 c10a5f1600211c01195e2356ebe9 '
+                '20012301 03c5c9 0303c5c9',
+                'cd0e01 00 cd0e01 02ff 545d2929c9 c10a5f1600211c01195e2356ebe9 '
+                '20012301 03c5c9 0303c5c9')
+        # A helper that scans an inline string with CPIR resumes after it.
+        fixture('STRING', 'cd0a01 0100 e52929d1c9 e101ffffafedb1e9',
+                'cd0a01 0100 545d2929c9 e101ffffafedb1e9')
+        # A continuation pushed onto a fresh stack is code, as is an
+        # address stored in a cell that is loaded and jumped through.
+        fixture('FRESH', '210701 c30c01 c9 e52929d1c9 310080e5c9',
+                '210701 c30c01 c9 545d2929c9 310080e5c9')
+        fixture('CELL', '210e01 220002 cd0a01 c9 2a0002e9 e52929d1c9',
+                '210e01 220002 cd0a01 c9 2a0002e9 545d2929c9')
+        # A helper that jumps through an inline word never returns, so the
+        # bytes after its CALL stay data.
+        fixture('NORETURN', 'cd0801 e52929d1c9 e15e2356ebe9', 'cd0801 e52929d1c9 e15e2356ebe9')
         fixture('LOAD', 'e5 2a 8031 eb e1 c9', 'ed5b 8031 0000 c9')
         # Branch into the window, data after a return, and live DE block rewrites.
         for name, image in [('TARGET', 'ca0401 e5 210100 d1 c9'),

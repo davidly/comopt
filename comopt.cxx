@@ -1,5 +1,6 @@
 // comopt: CP/M .COM to Microsoft M80 Z80 source and a layout-preserving peephole pass.
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -228,59 +229,6 @@ int inlineBytes(const Bytes &b, int t, int end) {
     return at(frame) ? 3 : at(word) ? 2 : 0;
 }
 
-// A runtime can enter a procedure whose address the caller passes in DE.
-// Follow straight-line code and direct jumps from the CALL target, tracking
-// which register pair or stack slot holds the incoming DE. A nested CALL
-// may change any register but is assumed to return with SP balanced.
-// The final JP (HL) must use the incoming value, which proves it is code.
-bool jumpsThroughDE(const Bytes &b, int t, int end) {
-    bool hl=false, de=true; // which pair holds the incoming DE value
-    vector<bool> stack;
-    auto pop=[&](bool &r) {
-        if (stack.empty()) return false;
-        r=stack.back();
-        stack.pop_back();
-        return true;
-    };
-    for (int steps=0, jumps=0; steps<32; ++steps) {
-        if (t<origin || t>=end) return false;
-        // Operands must also lie inside the image.
-        int op=b[t];
-        int size=(op==0xc3 || op==0xcd || op==0x21 || op==0x2a || op==0x22 ||
-                  op==0x32 || op==0x3a || op==0x01) ? 3 :
-                 (op==0x06 || op==0x0e || op==0x3e) ? 2 : 1;
-        if (t+size>end) return false;
-        bool scratch;
-        switch (op) {
-        case 0xc3: // JP nn
-            if (++jumps>2) return false;
-            t=word(b,t+1);
-            continue;
-        case 0xe9: return hl; // JP (HL)
-        case 0xeb: swap(hl,de); t+=1; continue; // EX DE,HL
-        case 0xe3: // EX (SP),HL
-            if (stack.empty()) return false;
-            swap(hl,stack.back()); t+=1; continue;
-        case 0xcd: // CALL nn
-            if (word(b,t+1)<origin || word(b,t+1)>=end) return false;
-            hl=de=false; t+=3; continue;
-        case 0x21: case 0x2a: hl=false; t+=3; continue; // LD HL,nn / LD HL,(nn)
-        case 0x22: case 0x32: case 0x3a: case 0x01: t+=3; continue; // stores, LD A,(nn), LD BC,nn
-        case 0x06: case 0x0e: case 0x3e: t+=2; continue; // LD B/C/A,n
-        case 0x09: case 0x19: case 0x29: case 0x39: hl=false; t+=1; continue; // ADD HL,rr
-        case 0xe5: stack.push_back(hl); t+=1; continue;
-        case 0xd5: stack.push_back(de); t+=1; continue;
-        case 0xc5: case 0xf5: stack.push_back(false); t+=1; continue;
-        case 0xe1: if (!pop(hl)) return false; t+=1; continue;
-        case 0xd1: if (!pop(de)) return false; t+=1; continue;
-        case 0xc1: case 0xf1: if (!pop(scratch)) return false; t+=1; continue;
-        case 0x00: t+=1; continue;
-        default: return false;
-        }
-    }
-    return false;
-}
-
 // A CALL may treat the return PC as an argument pointer. Stop tracing
 // that path when its continuation is uncertain. Independently reachable
 // targets will still be visited. Match machine code, never tool names.
@@ -308,6 +256,8 @@ bool consumesPC(const Bytes &b, int t, int end) {
     return at(u,{0xe1,0x22,-1,-1,0xd1,0x1a,0xb7}) || // Pascal/MT strings
            at(u,{0xe1,0x22,-1,-1,0xe1,0x7e,0x23,0xe5}); // C/80 offsets
 }
+
+#include "pointers.hxx"
 
 Lines disassemble(const string &image) {
     if (image.empty() || image.size() > 65536-origin)
@@ -497,8 +447,12 @@ Lines disassemble(const string &image) {
     }
     map<int,Ins> code;
     vector<bool> used(end);
+    // Trace direct flow, then add entries proven by indirect jumps and
+    // returns, until no new ones appear.
+    CodePointers pointers(b,limit,code);
+    for (int round = 0; ; ++round) {
     while (!todo.empty()) {
-        int pc = todo.back(), loadedDE = -1;
+        int pc = todo.back();
         todo.pop_back();
         while (executable(pc) && !used[pc]) {
             // The precompiled runtime cannot branch directly into the later
@@ -541,14 +495,6 @@ Lines disassemble(const string &image) {
                 if (b[pc]==0x22 && executable(addr+1)) protectedByte[addr+1]=true;
             }
             code.emplace(pc,ins);
-            // LD DE,nn may be followed by byte loads before the CALL.
-            if (!turbo && b[pc]==0xcd && loadedDE>=0 &&
-                jumpsThroughDE(b,ins.target,limit) && executable(loadedDE)) {
-                labels.insert(loadedDE);
-                todo.push_back(loadedDE);
-            }
-            if (b[pc]==0x11) loadedDE=word(b,pc+1);
-            else if (b[pc]!=0x06 && b[pc]!=0x0e && b[pc]!=0x3e) loadedDE=-1;
             if (!turbo && b[pc]==0xcd && executable(ins.target))
                 if (int n=inlineBytes(b,ins.target,limit)) next+=n;
             if (!turbo && b[pc]==0xcd && consumesPC(b,ins.target,limit)) break;
@@ -604,8 +550,48 @@ Lines disassemble(const string &image) {
                 word(b,t+11)==word(b,t+6)+1 && b[t+13]==0x23 && b[t+14]==0xe5 &&
                 b[t+15]==0x3a && word(b,t+16)==word(b,t+1))
                 next += 2;
+            // Otherwise use the callee's return summary. A helper that
+            // always returns past inline bytes skips them as data. When its
+            // return depends on those bytes, an exact walk of this call site
+            // reads them. When it never returns here and its other returns
+            // vary or are unknown, as for an unresolved switch, tracing stops.
+            if (!turbo && (b[pc]==0xcd || (b[pc]&0xc7)==0xc4) && next==pc+3 &&
+                executable(ins.target)) {
+                const auto *rp = &pointers.returnsOf(ins.target);
+                if (rp->unknown)
+                    rp = &pointers.returnsAt(ins.target,next);
+                else if (rp->offsets.empty() && rp->consumed) {
+                    // Use an exact walk only when it finds where the CALL returns.
+                    const auto &e = pointers.returnsAt(ins.target,next);
+                    if (!e.unknown && !e.offsets.empty()) rp = &e;
+                }
+                const auto &r = *rp;
+                bool normal = r.offsets.count(0);
+                for (int q : r.targets)
+                    if (!used[q]) { labels.insert(q); todo.push_back(q); }
+                for (int k : r.offsets)
+                    if (k && (normal || r.exact || b[pc]!=0xcd) && executable(next+k)) {
+                        labels.insert(next+k);
+                        todo.push_back(next+k);
+                    }
+                // A helper that reads the bytes after the CALL and never
+                // returns to it treats them as data, as for a string.
+                if (!normal && b[pc]==0xcd && r.offsets.empty() && r.reads) break;
+                if (!normal && b[pc]==0xcd && (r.unknown || !r.offsets.empty())) {
+                    if (r.offsets.size()>1 || r.unknown) break;
+                    next += *r.offsets.begin();
+                }
+            }
             pc = next;
         }
+    }
+        if (turbo || round == 16) break;
+        for (int t : pointers.run())
+            if (!used[t]) {
+                labels.insert(t);
+                todo.push_back(t);
+            }
+        if (todo.empty()) break;
     }
 
     Lines out = {"; comopt Z80 listing v1", "\t.z80","\taseg","\torg 0100h"};
