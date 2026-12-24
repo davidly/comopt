@@ -130,7 +130,7 @@ def optimize(work,entries,jobs):
         sha,path=item
         dest=work/'opt'/sha
         if (dest/'run.log').exists(): return
-        p=subprocess.run([ROOT/'optimize.sh','-O2',path,dest],capture_output=True,timeout=120)
+        p=subprocess.run([sys.executable,ROOT/'optimize.py','-O2',path,dest],capture_output=True,timeout=120)
         (dest/'run.log').write_bytes(p.stdout+p.stderr)
         if p.returncode:
             print('reject',path.parent.name,path.name,(p.stdout+p.stderr)[-110:],flush=True)
@@ -240,6 +240,8 @@ def report(work,rows,entries,dest):
 
 def main():
     import tempfile
+    if os.name=='nt':
+        sys.exit('toolaudit.py builds an instrumented ntvcm with g++: run it on Linux or WSL')
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('-j',type=int,default=6)
     parser.add_argument('--out',type=Path,default=ROOT/'out'/'tool-audit')

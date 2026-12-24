@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """Build local Turbo Pascal examples, round-trip, and compare emulated results."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
-ROOT = Path(__file__).resolve().parent
-COMPILERS = Path.home() / 'github/cpm_compilers'
+from optimize import COMOPT, COMPILERS, IS_WINDOWS, ROOT, find_ntvcm
+
+NTVCM = find_ntvcm()
+# The compilers' own m.sh and m.bat scripts expect ntvcm on the PATH.
+if os.path.dirname(NTVCM):
+    os.environ['PATH'] = os.path.dirname(NTVCM) + os.pathsep + os.environ.get('PATH', '')
 
 
 def run(*args):
+    args = [str(a) for a in args]
     p = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, timeout=60)
     if p.returncode:
@@ -19,8 +26,37 @@ def run(*args):
     return p.stdout
 
 
+def optimize(*args):
+    """Run optimize.py, the script behind optimize.sh and optimize.bat."""
+    return run(sys.executable, ROOT/'optimize.py', *args)
+
+
+def build_comopt():
+    if IS_WINDOWS:
+        run('cmd', '/c', ROOT/'m.bat')
+    else:
+        run(ROOT/'m.sh')
+
+
+def build_script(name):
+    """Run a compiler folder's own build script on one program."""
+    # .\ also works when NoDefaultCurrentDirectoryInExePath is set.
+    return run('cmd', '/c', r'.\m.bat', name) if IS_WINDOWS else run('bash', 'm.sh', name)
+
+
+@contextmanager
+def leaving_scratch():
+    """Return to ROOT before a scratch directory is removed. Windows can't
+    remove the current directory."""
+    try:
+        yield
+    finally:
+        os.chdir(ROOT)
+
+
 def execute(path, name, *options, args=()):
-    output = run('ntvcm', '-c', '-p', *options, path, *args)
+    # The Windows build of ntvcm ends lines with CR LF.
+    output = run(NTVCM, '-c', '-p', *options, path, *args).replace(b'\r\n', b'\n')
     result, sep, stats = output.partition(b'\nelapsed milliseconds:')
     if not sep:
         raise RuntimeError(output)
@@ -35,7 +71,7 @@ def compile_pascal(name):
     # TurboCL expects CRLF. The samples in the repository mix LF and CRLF.
     src = Path(name + '.PAS')
     src.write_bytes(src.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
-    log = run('ntvcm', '-c', 'TURBOCL.COM', src)
+    log = run(NTVCM, '-c', 'TURBOCL.COM', src)
     binary = Path(name + '.COM')
     if not binary.exists():
         raise RuntimeError(log)
@@ -44,7 +80,7 @@ def compile_pascal(name):
 
 def check(name, version):
     binary = compile_pascal(name)
-    run(ROOT / 'optimize.sh', binary, name)
+    optimize(binary, name)
     original = binary.read_bytes()
     out = Path(name)
     assert (out/'BASE.COM').read_bytes() == original
@@ -63,7 +99,7 @@ def check(name, version):
     assert before and before == after, (name, before, after)
     assert c2 < c1, (name, c1, c2)
     fast = Path(name+'2')
-    run(ROOT / 'optimize.sh', '-O2', binary, fast)
+    optimize('-O2', binary, fast)
     new = (fast/'FAST.COM').read_bytes()
     result, c3 = execute(fast/'FAST.COM', name)
     assert before == result, (name, before[:100], result[:100])
@@ -85,7 +121,7 @@ def check(name, version):
 
 def reject_unsafe_inputs():
     def rejected(args, message):
-        p = subprocess.run([ROOT/'comopt', *args], capture_output=True)
+        p = subprocess.run([COMOPT, *args], capture_output=True)
         assert p.returncode != 0 and message in p.stderr, (args, p.stderr)
 
     rejected(['-O2', 'COPY.COM', 'NO.MAC'], b'fresh comopt listing')
@@ -94,7 +130,7 @@ def reject_unsafe_inputs():
     # The TP3 startup has LD HL,heap followed by LD DE,stack.
     image[entry+16:entry+18] = (len(image)+256+1024).to_bytes(2, 'little')
     Path('TIGHT.COM').write_bytes(image)
-    run(ROOT/'comopt', 'TIGHT.COM', 'TIGHT.MAC')
+    run(COMOPT, 'TIGHT.COM', 'TIGHT.MAC')
     rejected(['-O2', 'TIGHT.MAC', 'NO.MAC'], b'insufficient space')
     image[entry+13:entry+15] = b'\0\0'
     Path('BAD.COM').write_bytes(image)
@@ -104,13 +140,13 @@ def reject_unsafe_inputs():
 def fixture(name, image, expected, *args):
     binary = Path(name + '.COM')
     binary.write_bytes(bytes.fromhex(image))
-    run(ROOT / 'optimize.sh', *args, binary, name)
+    optimize(*args, binary, name)
     assert (Path(name)/'FAST.COM').read_bytes() == bytes.fromhex(expected), name
 
 
 def main():
-    run(ROOT / 'm.sh')
-    with TemporaryDirectory() as d:
+    build_comopt()
+    with TemporaryDirectory() as d, leaving_scratch():
         os.chdir(d)
         # Reduced examples from the compiler audit. The original dead
         # register writes are actually inline operands or patch locations.
@@ -192,6 +228,19 @@ end.
                 '3e07 320028 110030 210020 010700 edb0 210030 0e07 edb0 424b 110001 15 2b7e23 c9',
                 '-O2')
         fixture('COPY', 'e5 29 29 d1 c9', '54 5d 29 29 c9')
+        # Tracing resumes after a Janus helper's inline word, which stays data.
+        fixture('INLINE', 'cd0a01 3412 e52929d1c9 e34e234623e3c9',
+                'cd0a01 3412 545d2929c9 e34e234623e3c9')
+        # A procedure address passed in DE and entered with JP (HL) is code,
+        # also through a nested CALL and EX (SP),HL. A helper that changes
+        # DE, or jumps through an unrelated HL, proves nothing.
+        fixture('DEJUMP', '110701 cd0c01 c9 e52929d1c9 ebe9',
+                '110701 cd0c01 c9 545d2929c9 ebe9')
+        fixture('NESTED', '110701 cd0d01 c9 e52929d1c9 c9 e5d5cd0c01e3eb21000039ebe9',
+                '110701 cd0d01 c9 545d2929c9 c9 e5d5cd0c01e3eb21000039ebe9')
+        for name, image in [('DECHANGE', '110701 cd0c01 c9 e52929d1c9 eb13e9'),
+                            ('HLJUMP', '110701 cd0c01 c9 e52929d1c9 e9')]:
+            fixture(name, image, image)
         fixture('LOAD', 'e5 2a 8031 eb e1 c9', 'ed5b 8031 0000 c9')
         # Branch into the window, data after a return, and live DE block rewrites.
         for name, image in [('TARGET', 'ca0401 e5 210100 d1 c9'),

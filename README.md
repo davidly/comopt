@@ -27,6 +27,21 @@ source. FAST.COM is the linked result. The default preserves file size and
 recognized Pascal runtime bytes. The -O2 mode keeps generic images the
 same size and can expand recognized Pascal images.
 
+On Windows, build with Visual C++ from an x64 developer command prompt
+and use the batch file. It finds ntvcm.exe on PATH or in `c:\ntbin`; set
+NTVCM to use another copy. Python 3 must be installed.
+
+```bat
+cd \github\comopt
+m.bat
+optimize.bat -O2 path\to\PROGRAM.COM out-speed
+ntvcm -c -p out-speed\FAST.COM
+```
+
+Both scripts run `optimize.py`, which holds the shared logic. It looks for
+M80 in the sibling `cpm_compilers\m80` folder; set CPM_COMPILERS to the
+cpm_compilers checkout, or M80_DIR to the folder itself.
+
 For listings alone, run the two stages directly.
 
 ```sh
@@ -92,8 +107,8 @@ Search FAST.MAC for `; block` to find the rewritten ranges.
 
 ## Benchmarking all compilers
 
-On Linux or WSL, build comopt and run the benchmark driver from the
-sibling cpm_compilers checkout.
+Build comopt and run the benchmark driver from the sibling cpm_compilers
+checkout.
 
 ```sh
 ./m.sh
@@ -101,8 +116,9 @@ cd ../cpm_compilers
 python3 perfrun.py --comopt -j 8
 ```
 
+On Windows, run `m.bat`, then `perfrun.bat --comopt -j 8` in cpm_compilers.
 Use `-b ttt` for one benchmark or `-k` to retain logs. The driver runs
-optimize.sh -O2 on generated standalone COMs in temporary directories.
+optimize.py -O2 on generated standalone COMs in temporary directories.
 It records the optimized TTT size and checks the usual expected results.
 Other rows still run and are marked unoptimized in the notes. A failed
 optimization is a failed benchmark. The output goes to perfrun_comopt.csv,
@@ -232,6 +248,10 @@ span all three compiler versions. The size column shows file growth.
 python3 -B ctest.py
 python3 test.py
 ```
+
+On Windows, run the same scripts with `py -3` from a developer command
+prompt, since each one rebuilds comopt.exe with m.bat. toolaudit.py
+builds an instrumented ntvcm with g++ and runs only on Linux or WSL.
 
 The C suite builds the benchmarks in temporary copies of Manx Aztec C
 1.05, 1.06B and 1.06D, BDS C 1.60, HI-TECH C 3.09 and Eco-C 3.43. It
@@ -391,3 +411,39 @@ The compiler audit found 24 output files with embedded runtime edits
 across five toolchains. Arnor BCPL contains multiple copies of its loop.
 The audit reports a matching span, which may not be unique. The slow
 tests also relocate the optimized loop before checking its registers.
+
+## Fifth pass over unchanged applications
+
+Profiles of the 70 remaining ties showed where their cycles went. In 41
+of them, more than half the cycles ran in image bytes the decoder had
+left as data, so no rewrite rule could reach them. Two decoder changes
+now trace more of that code.
+
+* Janus Ada helpers read a two- or three-byte argument after the CALL
+  and store the advanced return address before doing anything else.
+  Tracing now resumes after those bytes, which remain data. Before,
+  it stopped at the CALL and missed the rest of the program.
+* Van Valzah Pascal enters a procedure through `LD DE,proc` and a
+  runtime CALL that ends in `EX DE,HL` and `JP (HL)`. The decoder
+  follows the CALL target's straight-line code, tracking which register
+  or stack slot holds the incoming DE. Only if the final JP (HL) uses
+  that value does the constant become a code label. A nested CALL may
+  change any register and must return with SP balanced.
+
+`python3 test.py` checks both rules on small images, including helpers
+that change DE or jump through an unrelated HL and so prove nothing.
+
+Four ties improved at millisecond resolution: Van Valzah Pascal v1 and
+v2 TTT used 4.94% fewer cycles, and Janus Ada 1.4.5 SIEVE and TTT used
+4.24% and 0.28% fewer. The full comparison now has 305 faster runs,
+66 ties and no slower runs. Janus E and MMI and Van Valzah MMI, already
+faster, improved again. The local file `out/unchanged-pass5.csv` holds
+paired times and cycle counts for the 70 previous ties.
+
+Most of the remaining ties are interpreters. Transam and Oxford Pascal,
+BASIC/Z and Clive Partridge BCPL dispatch through computed jumps whose
+handlers may read the opcode, so their fetch loops cannot be shortened
+in place. Mix C and Microsoft COBOL overwrite their own images at run
+time, so tracing their hot addresses statically corrupts the programs.
+BLS Pascal, COBOL and BASCOM spend most cycles in runtimes loaded
+outside the COM image.

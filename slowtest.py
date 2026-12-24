@@ -7,29 +7,30 @@ import shutil
 import struct
 from tempfile import TemporaryDirectory
 
-from test import ROOT, COMPILERS, execute, run
+import sys
+from test import ROOT, COMPILERS, NTVCM, build_comopt, build_script, execute, optimize, run
 
 
 def check(folder, name):
     binary = Path(name+'.COM')
     binary.unlink(missing_ok=True)
     if 'S-BASIC' in folder:
-        run('ntvcm', '-8', 'SBASIC', name+'.BAS')
+        run(NTVCM, '-8', 'SBASIC', name+'.BAS')
     elif folder.startswith('Nevada'):
-        run('ntvcm', 'FORT', name)
-        run('ntvcm', 'FRUN', name+'.c')
+        run(NTVCM, 'FORT', name)
+        run(NTVCM, 'FRUN', name+'.c')
     elif folder.startswith('SuperSoft fortran'):
         # FOR rejects the sample's # comment. Use a fixed-form comment.
         src = Path(name+'.FOR')
         src.write_bytes(re.sub(rb'(?m)^#', b'C', src.read_bytes()))
-        log = run('ntvcm', 'FOR', name)
+        log = run(NTVCM, 'FOR', name)
         if b'ERRORS DETECTED' in log:
             raise RuntimeError(log[:500])
-        run('ntvcm', 'LOADER', name+'/M/S/L,MLIB')
+        run(NTVCM, 'LOADER', name+'/M/S/L,MLIB')
     else:
-        run('bash', 'm.sh', name)
+        build_script(name)
     out = Path('opt-'+name)
-    run(ROOT/'optimize.sh', '-O2', binary, out)
+    optimize('-O2', binary, out)
     fast = out/'FAST.COM'
     assert binary.stat().st_size == fast.stat().st_size
     args = ['-n'] if 'S-BASIC' in folder else []
@@ -128,8 +129,8 @@ def check_products():
 }
 '''
     Path('FPROD.C').write_bytes(src.replace('\n','\r\n').encode())
-    run('bash', 'm.sh', 'FPROD')
-    run(ROOT/'optimize.sh', '-O2', 'FPROD.COM', 'opt-fprod')
+    build_script('FPROD')
+    optimize('-O2', 'FPROD.COM', 'opt-fprod')
     listing = Path('opt-fprod/FAST.MAC').read_text()
     assert 'mantissa shifts' in listing
     a, _ = execute('FPROD.COM', 'FPROD')
@@ -206,7 +207,7 @@ def check_multiply():
             image.extend(bytes.fromhex('b7 ed52 c0'))
     image.extend(bytes.fromhex('0e02 1e21 c30500'))  # print ! on success
     Path('MUL.COM').write_bytes(image)
-    run(ROOT/'optimize.sh', '-O2', 'MUL.COM', 'opt-mul')
+    optimize('-O2', 'MUL.COM', 'opt-mul')
     assert 'byte multiply' in Path('opt-mul/FAST.MAC').read_text()
     for path in ['MUL.COM', 'opt-mul/FAST.COM']:
         assert execute(path, 'MUL')[0].strip() == b'!', path
@@ -228,12 +229,12 @@ def check_dividers():
             os.chdir(work)
             try:
                 if folder.startswith('intel'):
-                    run('python3',COMPILERS.parent/'ntvcm/plm80/compile.py','E.PLM','-o','E.COM')
+                    run(sys.executable,COMPILERS.parent/'ntvcm/plm80/compile.py','E.PLM','-o','E.COM')
                 else:
-                    run('bash','m.sh','E')
+                    build_script('E')
                 binary=Path('E.COM')
                 out=Path('opt-div')
-                run(ROOT/'optimize.sh','-O2',binary,out)
+                optimize('-O2',binary,out)
                 check_arithmetic(binary,out,rule,offset,setup=setup)
                 assert execute(binary,'E')[0] == execute(out/'FAST.COM','E')[0]
             finally:
@@ -265,10 +266,10 @@ def check_loop_helpers():
             shutil.copytree(COMPILERS/folder,work)
             os.chdir(work)
             try:
-                run('bash','m.sh',name)
+                build_script(name)
                 binary=Path(name+'.COM')
                 out=Path('opt-helper')
-                run(ROOT/'optimize.sh','-O2',binary,out)
+                optimize('-O2',binary,out)
                 for rule,offset,setup in tests:
                     check_arithmetic(binary,out,rule,offset,setup=setup,
                                      stack=rule=='counted product')
@@ -278,7 +279,7 @@ def check_loop_helpers():
 
 
 def main():
-    run(ROOT/'m.sh')
+    build_comopt()
     check_dividers()
     check_loop_helpers()
     for folder in ['g Ohnysty S-BASIC v5.4b', 'supersoft ada v120a', 'small-c v12',

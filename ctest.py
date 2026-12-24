@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
-from test import COMPILERS, ROOT, execute, run
+from test import COMPILERS, ROOT, build_comopt, build_script, execute, optimize, run
 
 # Original vintage build scripts use uppercase short names. Work in disposable
 # copies so the compilers and their output cannot collide across versions.
@@ -73,12 +73,12 @@ def check_manx(out):
 
 
 def check(name):
-    build = run('bash', 'm.sh', name)
+    build = build_script(name)
     binary = Path(name + '.COM')
     if not binary.is_file():
         raise RuntimeError(build)
     out = Path('opt-' + name)
-    run(ROOT/'optimize.sh', '-O2', binary, out)
+    optimize('-O2', binary, out)
     assert binary.read_bytes() == (out/'BASE.COM').read_bytes()
     assert binary.stat().st_size == (out/'FAST.COM').stat().st_size
     before, c1 = execute(binary, name)
@@ -92,7 +92,7 @@ def check(name):
 
 
 def main():
-    run(ROOT/'m.sh')
+    build_comopt()
     for folder in FOLDERS:
         print(folder, flush=True)
         with TemporaryDirectory() as d:

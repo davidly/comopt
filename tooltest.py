@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
-from test import ROOT, COMPILERS, run
+from test import ROOT, COMPILERS, NTVCM, build_comopt, optimize, run
 
 # Commands from each compiler's m.sh, retaining intermediate files.
 CHAINS = [
@@ -31,7 +31,7 @@ def build(work, name, commands, extensions):
         path.unlink(missing_ok=True)
     cycles, messages = [], []
     for command in commands:
-        log = subprocess.run(['ntvcm', '-c', '-p', *command.replace('@', name).split()],
+        log = subprocess.run([NTVCM, '-c', '-p', *command.replace('@', name).split()],
                              cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, timeout=60, check=True).stdout
         console, _, stats = log.partition(b'\nelapsed milliseconds:')
@@ -52,7 +52,7 @@ def check(folder, tools, commands, extensions):
         for tool in tools.split():
             out = Path(temp)/tool
             binary = fast/(tool+'.COM')
-            run(ROOT/'optimize.sh', '-O2', binary, out)
+            optimize('-O2', binary, out)
             shutil.copyfile(out/'FAST.COM', binary)
         totals = [[0]*len(commands) for _ in range(2)]
         for name in 'SIEVE E TTT MMI MM TM'.split():
@@ -75,6 +75,6 @@ def check(folder, tools, commands, extensions):
 
 
 if __name__ == '__main__':
-    run(ROOT/'m.sh')
+    build_comopt()
     for chain in CHAINS:
         check(*chain)

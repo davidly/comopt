@@ -215,6 +215,72 @@ bool mtDispatch(const Bytes &b,int p,int limit) {
     return true;
 }
 
+// Janus helpers read a fixed number of inline bytes through the return
+// PC and store the advanced pointer back with EX (SP),HL before doing
+// anything else. Tracing resumes after those bytes, which remain data.
+int inlineBytes(const Bytes &b, int t, int end) {
+    static const Bytes word={0xe3,0x4e,0x23,0x46,0x23,0xe3};
+    static const Bytes frame={0xe3,0x4e,0x23,0x46,0x23,0x5e,0x23,0xe3};
+    auto at=[&](const Bytes &pattern) {
+        return t>=origin && t+int(pattern.size())<=end &&
+               equal(pattern.begin(),pattern.end(),b.begin()+t);
+    };
+    return at(frame) ? 3 : at(word) ? 2 : 0;
+}
+
+// A runtime can enter a procedure whose address the caller passes in DE.
+// Follow straight-line code and direct jumps from the CALL target, tracking
+// which register pair or stack slot holds the incoming DE. A nested CALL
+// may change any register but is assumed to return with SP balanced.
+// The final JP (HL) must use the incoming value, which proves it is code.
+bool jumpsThroughDE(const Bytes &b, int t, int end) {
+    bool hl=false, de=true; // which pair holds the incoming DE value
+    vector<bool> stack;
+    auto pop=[&](bool &r) {
+        if (stack.empty()) return false;
+        r=stack.back();
+        stack.pop_back();
+        return true;
+    };
+    for (int steps=0, jumps=0; steps<32; ++steps) {
+        if (t<origin || t>=end) return false;
+        // Operands must also lie inside the image.
+        int op=b[t];
+        int size=(op==0xc3 || op==0xcd || op==0x21 || op==0x2a || op==0x22 ||
+                  op==0x32 || op==0x3a || op==0x01) ? 3 :
+                 (op==0x06 || op==0x0e || op==0x3e) ? 2 : 1;
+        if (t+size>end) return false;
+        bool scratch;
+        switch (op) {
+        case 0xc3: // JP nn
+            if (++jumps>2) return false;
+            t=word(b,t+1);
+            continue;
+        case 0xe9: return hl; // JP (HL)
+        case 0xeb: swap(hl,de); t+=1; continue; // EX DE,HL
+        case 0xe3: // EX (SP),HL
+            if (stack.empty()) return false;
+            swap(hl,stack.back()); t+=1; continue;
+        case 0xcd: // CALL nn
+            if (word(b,t+1)<origin || word(b,t+1)>=end) return false;
+            hl=de=false; t+=3; continue;
+        case 0x21: case 0x2a: hl=false; t+=3; continue; // LD HL,nn / LD HL,(nn)
+        case 0x22: case 0x32: case 0x3a: case 0x01: t+=3; continue; // stores, LD A,(nn), LD BC,nn
+        case 0x06: case 0x0e: case 0x3e: t+=2; continue; // LD B/C/A,n
+        case 0x09: case 0x19: case 0x29: case 0x39: hl=false; t+=1; continue; // ADD HL,rr
+        case 0xe5: stack.push_back(hl); t+=1; continue;
+        case 0xd5: stack.push_back(de); t+=1; continue;
+        case 0xc5: case 0xf5: stack.push_back(false); t+=1; continue;
+        case 0xe1: if (!pop(hl)) return false; t+=1; continue;
+        case 0xd1: if (!pop(de)) return false; t+=1; continue;
+        case 0xc1: case 0xf1: if (!pop(scratch)) return false; t+=1; continue;
+        case 0x00: t+=1; continue;
+        default: return false;
+        }
+    }
+    return false;
+}
+
 // A CALL may treat the return PC as an argument pointer. Stop tracing
 // that path when its continuation is uncertain. Independently reachable
 // targets will still be visited. Match machine code, never tool names.
@@ -227,12 +293,10 @@ bool consumesPC(const Bytes &b, int t, int end) {
         }
         return true;
     };
-    if (at(t,{0xe3,0x4e,0x23,0x46,0x23,0x5e,0x23,0xe3}) || // Janus frame offset
-        at(t,{0xeb,0xe1,0x4e,0x23,0x46,0x23,0x78,0xb1}) || // Small-C switch
+    if (at(t,{0xeb,0xe1,0x4e,0x23,0x46,0x23,0x78,0xb1}) || // Small-C switch
         at(t,{0x29,0x4d,0x44,0xed,0x52,0xda,-1,-1,0xe1,0x19,0xe5}) || // Modula-2
         at(t,{0xe1,0x22,-1,-1,0x4e,0x23,0x46,0x23,0x5e,0x23,0x56}) || // Draco
         at(t,{0x2a,-1,-1,0x2b,0x70,0x2b,0x71,0x22,-1,-1,0xc1,0xc3}) || // threaded Forth
-        at(t,{0xe3,0x4e,0x23,0x46,0x23,0xe3}) || // Janus word
         at(t,{0xe3,0x7e,0x23,0xe3}) || // Nevada inline byte
         at(t,{0xe1,0x5e,0x23,0x56,0x23,0x7e,0x23}) ||
         at(t,{0x21,-1,-1,0x22,-1,-1,0xe1,0xd5,0x5e,0x23,0x56,0x23,0xe3}))
@@ -434,7 +498,7 @@ Lines disassemble(const string &image) {
     map<int,Ins> code;
     vector<bool> used(end);
     while (!todo.empty()) {
-        int pc = todo.back();
+        int pc = todo.back(), loadedDE = -1;
         todo.pop_back();
         while (executable(pc) && !used[pc]) {
             // The precompiled runtime cannot branch directly into the later
@@ -477,6 +541,16 @@ Lines disassemble(const string &image) {
                 if (b[pc]==0x22 && executable(addr+1)) protectedByte[addr+1]=true;
             }
             code.emplace(pc,ins);
+            // LD DE,nn may be followed by byte loads before the CALL.
+            if (!turbo && b[pc]==0xcd && loadedDE>=0 &&
+                jumpsThroughDE(b,ins.target,limit) && executable(loadedDE)) {
+                labels.insert(loadedDE);
+                todo.push_back(loadedDE);
+            }
+            if (b[pc]==0x11) loadedDE=word(b,pc+1);
+            else if (b[pc]!=0x06 && b[pc]!=0x0e && b[pc]!=0x3e) loadedDE=-1;
+            if (!turbo && b[pc]==0xcd && executable(ins.target))
+                if (int n=inlineBytes(b,ins.target,limit)) next+=n;
             if (!turbo && b[pc]==0xcd && consumesPC(b,ins.target,limit)) break;
             if (ins.stop || (turbo && pc < start && next >= start)) break;
             // RST may dispatch inline bytecode (e.g. Pascal/MT).

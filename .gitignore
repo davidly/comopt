@@ -2,3 +2,5 @@
 /out/
 
 __pycache__/
+/comopt.exe
+/comopt.obj
