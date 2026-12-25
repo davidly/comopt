@@ -204,6 +204,19 @@ def main():
             ('zerojz', '110000 b7 ed52 ca0901 110000 7e b7 c9',
              '24 25 2005 2c 2d ca0901 110000 7e b7 c9'),
             ('zerolive', '110000 b7 ed52 c20901 c9', '110000 b7 ed52 c20901 c9'),
+            # BDS C signed comparisons with a constant, through its helpers
+            # for HL > DE and HL < DE. A, DE, HL and F are then overwritten.
+            ('bdsgt', '2a2601 11fe1f cd1501 da0c01 210000 110000 7e b7 c9'
+                      ' eb 7c aa f22001 7c b7 f0 37 c9 7c ba c0 7d bb c9 0000',
+             '2a2601 110160 b7 ed5a ea0c01 210000 110000 7e b7 c9'
+             ' eb 7c aa f22001 7c b7 f0 37 c9 7c ba c0 7d bb c9 0000'),
+            ('bdslt', '2a2601 110900 cd1501 d20c01 210000 110000 7e b7 c9'
+                      ' eb 7c aa f22001 7a b7 f0 37 c9 7a bc c0 7b bd c9 0000',
+             '2a2601 11f77f b7 ed5a ea0c01 210000 110000 7e b7 c9'
+             ' eb 7c aa f22001 7a b7 f0 37 c9 7a bc c0 7b bd c9 0000'),
+            # A local word incremented through HL.
+            ('memword', '211301 5e 23 56 13 72 2b 73 210000 110000 7e b7 c9 0000',
+             '211301 34 2004 23 34 0000 210000 110000 7e b7 c9 0000'),
         ]:
             fixture(name, image, expected, '-O2')
         # Code reached only indirectly. Each image hides the frame word

@@ -1383,6 +1383,14 @@ struct GenericPass {
             if (signWrite(cur)) write |= RS;
             if (carryRead(cur)) read |= RY;
             if (carryWrite(cur)) write |= RY;
+            // EX DE,HL moves a changed DE into HL and the reverse, so the
+            // question becomes whether the other pair is read later.
+            if (cur == "ex de,hl") {
+                int m = st.mask;
+                st.mask = (m & ~(RD|RE|RH|RL)) | (m & RD ? RH : 0) | (m & RE ? RL : 0) |
+                          (m & RH ? RD : 0) | (m & RL ? RE : 0);
+                read = write = 0;
+            }
             if (f == UNKNOWN || (read & st.mask)) return false;
             st.mask &= ~write;
             auto fall = [&](State s) {
@@ -1598,6 +1606,62 @@ struct GenericPass {
         return 3;
     }
 
+    // A signed comparison helper, called with a constant in DE:
+    //   ex de,hl / ld a,h / xor d / jp p,same / ld a,r / or a / ret p / scf / ret
+    // returns carry for HL > K (same: ld a,h / cp d ...) or HL < K
+    // (same: ld a,d / cp h ...). For K >= 0, HL > K exactly when adding
+    // the positive 7FFFh-K overflows; HL < K when adding 8000h-K does not.
+    //   ld de,C / or a / adc hl,de / jp pe|po,L
+    // A, DE, HL and all flags must be dead after both edges, as the helper
+    // also leaves them changed.
+    size_t signedConstant(size_t i) {
+        string s = op(i), call = op(i+1), j = op(i+2);
+        if (s.size() != 12 || s.compare(0,6,"ld de,") != 0 || call.size() != 10 ||
+            call.compare(0,6,"call L") != 0 ||
+            !(j.rfind("jp c,L",0) == 0 || j.rfind("jp nc,L",0) == 0)) return 0;
+        auto h = targets.find(call.substr(5));
+        if (h == targets.end()) return 0;
+        size_t t = h->second;
+        string p = op(t+3);
+        if (op(t) != "ex de,hl" || !match(t+1,{"ld a,h","xor d"}) ||
+            p.size() != 10 || p.compare(0,6,"jp p,L") != 0) return 0;
+        auto same = targets.find(p.substr(5));
+        if (same == targets.end()) return 0;
+        size_t q = same->second;
+        bool greater;
+        if (match(q,{"ld a,h","cp d","ret nz","ld a,l","cp e","ret"}) &&
+            match(t+4,{"ld a,h","or a","ret p","scf","ret"})) greater = true;
+        else if (match(q,{"ld a,d","cp h","ret nz","ld a,e","cp l","ret"}) &&
+                 match(t+4,{"ld a,d","or a","ret p","scf","ret"})) greater = false;
+        else return 0;
+        int k = stoi(s.substr(6,5),nullptr,16);
+        if (k > 0x7fff || (!greater && k == 0)) return 0;
+        string dest = j.substr(j.size()-5);
+        auto d = targets.find(dest);
+        int mask = RA|RD|RE|RH|RL|RS|RY;
+        if (d == targets.end() || !window(i,3,9) || !deadAt(i+3,mask) || !deadAt(d->second,mask))
+            return 0;
+        bool carry = j[3] == 'c';
+        string cc = (carry == greater) ? "pe" : "po";
+        replace(i,3,"signed constant comparison",{"ld de,"+wordVal(greater ? 0x7fff-k : 0x8000-k),
+            "or a","adc hl,de","jp "+cc+","+dest});
+        return 3;
+    }
+
+    // A word incremented through HL in memory, as for i++ on a local:
+    //   ld e,(hl) / inc hl / ld d,(hl) / inc de / ld (hl),d / dec hl / ld (hl),e
+    // With DE, HL and the flags other than carry dead, increment in place:
+    //   inc (hl) / jr nz,skip / inc hl / inc (hl) / 2 x nop / skip:
+    // 23 T-states instead of 46 when the low byte does not wrap.
+    size_t memoryWord(size_t i) {
+        if (!match(i,{"ld e,(hl)","inc hl","ld d,(hl)","inc de","ld (hl),d","dec hl","ld (hl),e"}) ||
+            !window(i,7,7) || !deadAt(i+7,RD|RE|RH|RL|RS)) return 0;
+        string skip = "MW"+hex4(code[i].pc);
+        replace(i,7,"memory word increment",{"inc (hl)","jr nz,"+skip,"inc hl","inc (hl)",
+            "nop","nop",skip+":"});
+        return 7;
+    }
+
     // ld de,0 / or a / sbc hl,de / jp|jr z|nz,L leaves HL unchanged and only
     // tests it for zero. Test each byte with INC/DEC instead, leaving A,
     // DE and carry alone. Z matches on both edges; the other flags, DE
@@ -1655,6 +1719,8 @@ struct GenericPass {
             if (!n && s.rfind("ld hl,(0",0)==0) n=staticWord(i);
             if (!n && s.rfind("push ",0)==0) n=quietPush(i);
             if (!n && s=="ld de,00000h") n=zeroTest(i);
+            if (!n && s.rfind("ld de,0",0)==0) n=signedConstant(i);
+            if (!n && s=="ld e,(hl)") n=memoryWord(i);
             if (n) { i+=n; continue; }
             if (s.rfind("ld hl,0",0)==0 && carriedWord(i)) { i+=2; continue; }
             if (s.rfind("ld (0",0)==0 && storedEdge(i)) { i+=2; continue; }
