@@ -13,6 +13,7 @@ struct GenericPass {
     map<string,int> refs;
     map<string,int> stats;
     set<int> loaded;
+    set<size_t> edited;   // code entries already replaced by this pass
 
     explicit GenericPass(Lines &lines) : src(lines) {
         for (size_t i = 0; i < src.size(); ++i) {
@@ -64,6 +65,7 @@ struct GenericPass {
     }
 
     void replace(size_t i, size_t n, const string &rule, const Lines &ops) {
+        for (size_t k = i; k < i+n; ++k) edited.insert(k);
         ++stats[rule];
         string text = "; "+hex4(code[i].pc)+" "+rule;
         for (const auto &s : ops) text += "\r\n"+string(s.back()==':' ? "" : "\t")+s;
@@ -1171,6 +1173,249 @@ struct GenericPass {
         return pat.size();
     }
 
+    // Register effects for liveness. A partial flag update reads F, as in
+    // the block pass. Index registers, SP and memory are not tracked.
+    enum { RA=1, RB=2, RC=4, RD=8, RE=16, RH=32, RL=64, RF=128 };
+    enum Flow { NEXT, JUMP, BRANCH, CALL, CCALL, RET, CRET, UNKNOWN };
+    static int reg8(const string &s) {
+        static const map<string,int> names = {{"a",RA},{"b",RB},{"c",RC},{"d",RD},
+            {"e",RE},{"h",RH},{"l",RL},{"bc",RB|RC},{"de",RD|RE},{"hl",RH|RL},
+            {"af",RA|RF}};
+        auto it = names.find(s);
+        return it == names.end() ? 0 : it->second;
+    }
+    static bool imm(const string &s) {
+        return s.size() >= 3 && s.front() == '0' && s.back() == 'h';
+    }
+    // Registers read when s is a source operand, or -1 if s is unknown.
+    static int source(const string &s) {
+        if (int r = reg8(s)) return s == "af" ? -1 : r;
+        if (imm(s) || s == "sp" || s == "ix" || s == "iy") return 0;
+        if (s.size() > 2 && s.front() == '(' && s.back() == ')') {
+            string a = s.substr(1,s.size()-2);
+            if (a == "hl" || a == "de" || a == "bc") return reg8(a);
+            if (a.rfind("ix",0) == 0 || a.rfind("iy",0) == 0 || imm(a)) return 0;
+        }
+        return -1;
+    }
+    static bool condition(const string &s) {
+        return s=="nz" || s=="z" || s=="nc" || s=="c" || s=="po" || s=="pe" || s=="p" || s=="m";
+    }
+    // Effects of one listing instruction; dest gets a branch target label.
+    static Flow effects(const string &s, int &read, int &write, string &dest) {
+        read = write = 0;
+        auto sp = s.find(' ');
+        string name = s.substr(0,sp), args = sp == string::npos ? "" : s.substr(sp+1);
+        auto comma = args.find(',');
+        string x = args.substr(0,comma), y = comma == string::npos ? "" : args.substr(comma+1);
+        bool mem = !x.empty() && x.front() == '(';
+        if (name == "nop" || name == "di" || name == "ei") return NEXT;
+        if (name == "ld") {
+            if (y.empty()) return UNKNOWN;
+            int r = source(y), w = mem ? 0 : reg8(x), a = mem ? source(x) : 0;
+            if (r < 0 || a < 0 || (!mem && !w && x != "sp" && x != "ix" && x != "iy") ||
+                x == "af" || (y.front() == '(' && mem)) return UNKNOWN;
+            read = r | a;
+            write = w;
+            return NEXT;
+        }
+        if (name == "push" || name == "pop") {
+            int r = reg8(x);
+            if (!r && x != "ix" && x != "iy") return UNKNOWN;
+            (name == "push" ? read : write) = r;
+            return NEXT;
+        }
+        if (s == "ex de,hl") { read = write = RD|RE|RH|RL; return NEXT; }
+        if (s == "ex (sp),hl") { read = write = RH|RL; return NEXT; }
+        if (s == "ex af,af'") { read = write = RA|RF; return NEXT; }
+        if (s == "exx") { read = write = RB|RC|RD|RE|RH|RL; return NEXT; }
+        if (name == "inc" || name == "dec") {
+            int r = source(x);
+            if (r < 0) return UNKNOWN;
+            bool pair = x == "bc" || x == "de" || x == "hl" || x == "sp" || x == "ix" || x == "iy";
+            read = r | (pair ? 0 : RF);
+            write = (mem ? 0 : r) | (pair ? 0 : RF);
+            return NEXT;
+        }
+        if ((name == "add" || name == "adc" || name == "sbc") &&
+            (x == "hl" || x == "ix" || x == "iy")) {
+            int r = source(y);
+            if (r < 0) return UNKNOWN;
+            read = r | (x == "hl" ? RH|RL : 0) | RF;
+            write = (x == "hl" ? RH|RL : 0) | RF;
+            return NEXT;
+        }
+        static const set<string> alu = {"add","adc","sub","sbc","and","or","xor","cp"};
+        if (alu.count(name)) {
+            string o = comma != string::npos && x == "a" ? y : args;
+            int r = source(o);
+            if (r < 0) return UNKNOWN;
+            bool carry = name == "adc" || name == "sbc";
+            bool self = o == "a" && (name == "xor" || name == "sub");
+            read = self ? 0 : RA | r | (carry ? RF : 0);
+            write = RF | (name == "cp" ? 0 : RA);
+            return NEXT;
+        }
+        if (s == "rla" || s == "rra" || s == "rlca" || s == "rrca" || s == "cpl" || s == "daa") {
+            read = write = RA|RF;
+            return NEXT;
+        }
+        if (s == "neg") { read = RA; write = RA|RF; return NEXT; }
+        if (s == "scf" || s == "ccf") { read = write = RF; return NEXT; }
+        static const set<string> rot = {"rl","rr","rlc","rrc","sla","sra","srl","sll"};
+        if (rot.count(name)) {
+            int r = source(x);
+            if (r < 0 || comma != string::npos) return UNKNOWN;
+            read = r | RF;
+            write = (mem ? 0 : r) | RF;
+            return NEXT;
+        }
+        if (name == "bit" || name == "set" || name == "res") {
+            int r = source(y);
+            if (r < 0) return UNKNOWN;
+            read = r | (name == "bit" ? RF : 0);
+            write = name == "bit" ? RF : (y.front() == '(' ? 0 : r);
+            return NEXT;
+        }
+        if (s == "ldir" || s == "lddr" || s == "ldi" || s == "ldd") {
+            read = write = RB|RC|RD|RE|RH|RL|RF;
+            return NEXT;
+        }
+        bool cond = comma != string::npos && condition(x);
+        string target = cond ? y : x;
+        bool label = target.size() == 5 && target[0] == 'L';
+        if (name == "jp" || name == "jr") {
+            if (!label) return UNKNOWN;
+            dest = target;
+            read = cond ? RF : 0;
+            return cond ? BRANCH : JUMP;
+        }
+        if (name == "djnz") {
+            if (!label) return UNKNOWN;
+            dest = target;
+            read = write = RB;
+            return BRANCH;
+        }
+        if (name == "call") {
+            if (!label) return UNKNOWN;
+            dest = target;
+            read = cond ? RF : 0;
+            return cond ? CCALL : CALL;
+        }
+        if (s == "ret") return RET;
+        if (name == "ret" && condition(args)) { read = RF; return CRET; }
+        return UNKNOWN;
+    }
+
+    // True if no path from code[i] reads a register in mask before writing
+    // it. Calls are followed with a return stack. A return from the routine
+    // the walk started in, an unknown instruction, data, an indirect jump
+    // or an instruction this pass has already rewritten counts as a read.
+    bool deadAt(size_t start, int mask) const {
+        struct State { size_t i; int mask; vector<size_t> rets; };
+        vector<State> work{{start,mask,{}}};
+        set<pair<size_t,pair<int,vector<size_t>>>> seen;
+        int budget = 3000;
+        while (!work.empty()) {
+            State st = move(work.back());
+            work.pop_back();
+            if (!st.mask) continue;
+            if (--budget < 0 || st.i >= code.size() || edited.count(st.i)) return false;
+            if (!seen.insert({st.i,{st.mask,st.rets}}).second) continue;
+            int read, write;
+            string dest;
+            Flow f = effects(code[st.i].op,read,write,dest);
+            if (f == UNKNOWN || (read & st.mask)) return false;
+            st.mask &= ~write;
+            auto fall = [&](State s) {
+                // Only labels may separate an instruction from the next one.
+                size_t k = s.i;
+                if (k+1 >= code.size()) return false;
+                for (size_t l = code[k].line+1; l < code[k+1].line; ++l) {
+                    const string &t = src[l];
+                    if (!(t.size() == 6 && t.front() == 'L' && t.back() == ':')) return false;
+                }
+                s.i = k+1;
+                work.push_back(move(s));
+                return true;
+            };
+            auto jump = [&](State s) {
+                auto t = targets.find(dest);
+                if (t == targets.end()) return false;
+                s.i = t->second;
+                work.push_back(move(s));
+                return true;
+            };
+            switch (f) {
+            case NEXT: if (!fall(st)) return false; break;
+            case JUMP: if (!jump(st)) return false; break;
+            case BRANCH: if (!fall(st) || !jump(st)) return false; break;
+            case CALL: case CCALL: {
+                if (f == CCALL && !fall(st)) return false;
+                State in = st;
+                in.rets.push_back(st.i+1);
+                if (in.rets.size() > 8 || !jump(in)) return false;
+                // The return resumes after the call, which must be adjacent.
+                State back = st;
+                if (!fall(back)) return false;
+                work.pop_back();
+                break;
+            }
+            case RET: case CRET: {
+                if (f == CRET && !fall(st)) return false;
+                if (st.rets.empty()) return false;
+                State back = st;
+                back.i = st.rets.back();
+                back.rets.pop_back();
+                work.push_back(move(back));
+                break;
+            }
+            default: return false;
+            }
+        }
+        return true;
+    }
+
+    // A word in an IX/IY frame incremented through HL:
+    //   ld l,(ix+n) / ld h,(ix+n+1) / inc hl / ld (ix+n),l / ld (ix+n+1),h
+    // When HL and F are dead afterwards, increment the bytes in place:
+    //   inc (ix+n) / jr nz,skip / inc (ix+n+1) / 5 x nop / skip:
+    // 35 T-states instead of 82 when the low byte does not wrap; the
+    // padding runs only on a carry. A decrement uses A (also dead) to see
+    // the borrow. A following DEC HL that restores the old pointer, as for
+    // p++, keeps the loads and only needs F dead.
+    size_t frameWord(size_t i) {
+        string s = op(i);
+        if (s.size() < 11 || (s.compare(0,7,"ld l,(i") != 0) || s.back() != ')') return 0;
+        string base = s.substr(6,2);
+        int n;
+        try { n = stoi(s.substr(8,s.size()-9)); } catch (...) { return 0; }
+        if (n < -128 || n > 126) return 0;
+        auto at = [&](int d) { return "("+base+(d < 0 ? "" : "+")+to_string(d)+")"; };
+        string lo = at(n), hi = at(n+1);
+        string step = op(i+2);
+        if ((step != "inc hl" && step != "dec hl") ||
+            !match(i,{"ld l,"+lo,"ld h,"+hi,step,"ld "+lo+",l","ld "+hi+",h"}) ||
+            !window(i,5,13)) return 0;
+        string skip = "FW"+hex4(code[i].pc);
+        if (step == "inc hl" && op(i+5) == "dec hl" && window(i,6,14) && deadAt(i+6,RF)) {
+            replace(i,6,"frame word post-increment",{"ld l,"+lo,"ld h,"+hi,"inc "+lo,
+                "jr nz,"+skip,"inc "+hi,skip+":"});
+            return 6;
+        }
+        if (step == "inc hl" && deadAt(i+5,RH|RL|RF)) {
+            replace(i,5,"frame word increment",{"inc "+lo,"jr nz,"+skip,"inc "+hi,
+                "nop","nop","nop","nop","nop",skip+":"});
+            return 5;
+        }
+        if (step == "dec hl" && deadAt(i+5,RA|RH|RL|RF)) {
+            replace(i,5,"frame word decrement",{"ld a,"+lo,"sub 001h","ld "+lo+",a",
+                "jr nc,"+skip,"dec "+hi,skip+":"});
+            return 5;
+        }
+        return 0;
+    }
+
     void run() {
         for (size_t i = 0; i < code.size();) {
             auto s = op(i);
@@ -1199,6 +1444,7 @@ struct GenericPass {
             if (s=="push bc" && op(i+1).rfind("ld (0",0)==0) n=overflowProduct(i);
             if (s=="ld b,011h") n=booth(i);
             if (s.rfind("ld (0",0)==0) n=forwardWord(i);
+            if (s.rfind("ld l,(i",0)==0) n=frameWord(i);
             if (n) { i+=n; continue; }
             if (s.rfind("ld hl,0",0)==0 && carriedWord(i)) { i+=2; continue; }
             if (s.rfind("ld (0",0)==0 && storedEdge(i)) { i+=2; continue; }

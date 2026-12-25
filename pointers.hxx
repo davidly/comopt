@@ -37,6 +37,17 @@ struct CodePointers {
         // Stack index addressed by HL, IX, IY and DE when each was formed
         // from SP, as by LD HL,n / ADD HL,SP, or NONE.
         array<int,4> sp{NONE,NONE,NONE,NONE};
+        // An unknown HL or DE formed by adding an unknown index to a
+        // constant table address, or -1. A byte loaded through such a
+        // pair remembers that table; both bytes of HL from one table at
+        // JP (HL) make the table a list of code addresses.
+        array<int,2> table{-1,-1};
+        array<int,NREG> from;
+        // An unknown byte read through HL while H held a known page and L
+        // was unknown remembers that page. L and H from two pages at
+        // JP (HL) make a split table of low and high address bytes.
+        array<int,NREG> page;
+        State() { from.fill(-1); page.fill(-1); }
     };
 
     const Bytes &b;
@@ -45,6 +56,9 @@ struct CodePointers {
     set<int> found;
     map<int,set<int>> stores;    // cell -> constants stored there
     set<int> jumpCells;          // cells loaded and jumped through
+    set<int> tables;             // address tables indexed and jumped through
+    set<pair<int,int>> splitTables; // pages of low and high address bytes
+    set<int> entries;            // decoded entries named by constants, walked
     struct Returns {
         set<int> offsets;        // bytes skipped after the CALL
         bool unknown = false;    // took its return address, then jumped
@@ -84,9 +98,17 @@ struct CodePointers {
     static int pairOf(const State &s, int hi, int lo) {
         return s.r[hi] >= 0 && s.r[lo] >= 0 ? s.r[hi] << 8 | s.r[lo] : -1;
     }
+    static void untable(State &s, int i) {
+        s.from[i] = -1;
+        s.page[i] = -1;
+        if (i == H || i == L) s.table[0] = -1;
+        if (i == D || i == E) s.table[1] = -1;
+    }
     static void setPair(State &s, int hi, int lo, int v) {
         s.r[hi] = v < 0 ? -1 : (v >> 8) & 255;
         s.r[lo] = v < 0 ? -1 : v & 255;
+        untable(s,hi);
+        untable(s,lo);
         unstack(s,hi);
         if (hi == H) s.cell[0] = -1;     // no longer the value loaded from a cell
         if (hi == XH) s.cell[1] = -1;
@@ -111,6 +133,7 @@ struct CodePointers {
     }
     static void setReg(State &s, int i, int v) {
         s.r[i] = v;
+        untable(s,i);
         unstack(s,i);
         if (i == H || i == L) s.cell[0] = -1;
         if (i == XH || i == XL) s.cell[1] = -1;
@@ -120,6 +143,9 @@ struct CodePointers {
         s.r.fill(-1);
         s.cell.fill(-1);
         s.sp.fill(NONE);
+        s.from.fill(-1);
+        s.page.fill(-1);
+        s.table.fill(-1);
         unflag(s);
     }
     static void unflag(State &s) { s.zf = s.sf = s.cf = -1; }
@@ -342,7 +368,13 @@ struct CodePointers {
                     if (src < 0) readVia(s,wh);
                     if (dst < 0) { mwrite(s.r[src]); continue; }
                     // Without a prefix the H and L forms name H and L.
-                    setReg(s,dst,src >= 0 ? s.r[src] : mread());
+                    int v = src >= 0 ? s.r[src] : mread();
+                    int from = ixr >= 0 ? -1 : src >= 0 ? s.from[src] :
+                               pairOf(s,H,L) < 0 ? s.table[0] : -1;
+                    int pg = ixr >= 0 ? -1 : src >= 0 ? s.page[src] :
+                             s.r[H] >= 0 && s.r[L] < 0 ? s.r[H] : -1;
+                    setReg(s,dst,v);
+                    if (v < 0) { s.from[dst] = from; s.page[dst] = pg; }
                     continue;
                 }
                 if (x == 2) {                              // ALU A,r
@@ -354,7 +386,13 @@ struct CodePointers {
                     switch (z) {
                     case 0:
                         if (y == 0) continue;              // NOP
-                        if (y == 1) { swap(s.r[A],s.r[A2]); unflag(s); continue; }
+                        if (y == 1) {
+                            swap(s.r[A],s.r[A2]);
+                            swap(s.from[A],s.from[A2]);
+                            swap(s.page[A],s.page[A2]);
+                            unflag(s);
+                            continue;
+                        }
                         if (y == 2) {                      // DJNZ
                             int v = s.r[B] < 0 ? -1 : (s.r[B]-1) & 255;
                             setReg(s,B,exact ? v : -1);
@@ -378,7 +416,16 @@ struct CodePointers {
                             unflag(s);
                             int lhs = pairOf(s,wh,wl);
                             int rhs = k == 3 ? -1 : pairOf(s,pairHi[k],pairLo[k]);
+                            // A constant table address plus an unknown index.
+                            auto tableAt = [&](int v) {
+                                return (executable(v) && !code.count(v)) || copiedFrom(v) >= 0;
+                            };
+                            int table = ixr >= 0 || k >= 2 ? -1 :
+                                        lhs >= 0 && rhs < 0 && tableAt(lhs) ? lhs :
+                                        rhs >= 0 && lhs < 0 && tableAt(rhs) ? rhs :
+                                        lhs < 0 && rhs < 0 ? s.table[0] : -1;
                             setPair(s,wh,wl,lhs >= 0 && rhs >= 0 ? (lhs+rhs) & 65535 : -1);
+                            if (ixr < 0 && pairOf(s,H,L) < 0) s.table[0] = table;
                             if (k == 3 && lhs >= 0)        // SP+n is a stack byte
                                 s.sp[wc] = int(s.stack.size()) - 1 - (lhs >= 0x8000 ? lhs - 65536 : lhs);
                         }
@@ -389,6 +436,14 @@ struct CodePointers {
                             auto it = s.mem.find(nn);
                             setPair(s,wh,wl,it == s.mem.end() ? -1 : it->second);
                             s.cell[wc] = nn;
+                            // A cell no decoded code stores to that holds the
+                            // address of a table in the image, as for a
+                            // pointer to a global vector of procedures.
+                            int t = executable(nn) && executable(nn+1) && !written.count(nn) &&
+                                    !written.count(nn+1) ? word(b,nn) : -1;
+                            if (ixr < 0 && it == s.mem.end() && executable(t) && !code.count(t) &&
+                                !inside(t))
+                                s.table[0] = t;
                         } else if (op == 0x22) {           // LD (nn),HL
                             int v = pairOf(s,wh,wl);
                             s.mem[nn] = v;
@@ -415,14 +470,19 @@ struct CodePointers {
                         int v = pairOf(s,pairHi[k],pairLo[k]);
                         int sl = k == 2 ? wc : k == 1 ? int(DESLOT) : -1;
                         int at = sl >= 0 ? s.sp[sl] : NONE;
+                        // INC HL keeps pointing into the same table.
+                        int t = k == 2 && ixr < 0 ? s.table[0] : k == 1 ? s.table[1] : -1;
                         setPair(s,pairHi[k],pairLo[k],v < 0 ? -1 : (v + (y & 1 ? -1 : 1)) & 65535);
+                        if (v < 0 && t >= 0) s.table[k == 2 ? 0 : 1] = t;
                         if (at != NONE) s.sp[sl] = at + (y & 1 ? 1 : -1);  // higher address, lower index
                         continue;
                     }
                     case 4: case 5:                        // INC r, DEC r
                         if (r8[y] < 0) readVia(s,wh);
                         if (r8[y] < 0 || ixr >= 0) { mwrite(-1); s.zf = s.sf = -1; }
-                        else if (exact && s.r[r8[y]] >= 0) {
+                        // INC H or DEC H with L unknown steps between the
+                        // pages of a split table.
+                        else if ((exact || (r8[y] == H && s.r[L] < 0)) && s.r[r8[y]] >= 0) {
                             int v = (s.r[r8[y]] + (z == 4 ? 1 : -1)) & 255;
                             setReg(s,r8[y],v);
                             flag(s,v,s.cf);
@@ -473,13 +533,30 @@ struct CodePointers {
                     }
                     if (y == 3) {                          // EXX
                         for (int i = 0; i < 6; ++i) swap(s.r[B+i],s.r[B2+i]);
+                        for (int i = 0; i < 6; ++i) swap(s.from[B+i],s.from[B2+i]);
+                        for (int i = 0; i < 6; ++i) swap(s.page[B+i],s.page[B2+i]);
+                        s.table.fill(-1);
                         s.cell[0] = -1;
                         s.sp[0] = s.sp[DESLOT] = NONE;
                         continue;
                     }
                     if (y == 5) {                          // JP (HL)
                         int v = pairOf(s,wh,wl);
+                        if (v < 0 && ixr < 0 && s.from[H] >= 0 && s.from[H] == s.from[L])
+                            tables.insert(s.from[H]);
+                        if (v < 0 && ixr < 0 && s.page[H] >= 0 && s.page[L] >= 0 &&
+                            s.page[H] != s.page[L])
+                            splitTables.insert({s.page[L] << 8,s.page[H] << 8});
                         if (v < 0) {
+                            // The address after the jump on top of the stack
+                            // is the return of a call made through HL, as by
+                            // PUSH of the return then the target loaded from
+                            // the stack, or EX (SP),HL.
+                            int n = int(s.stack.size());
+                            if (n >= 2 && s.stack[n-1] >= 0 && s.stack[n-2] >= 0 &&
+                                (s.stack[n-2] << 8 | s.stack[n-1]) == next &&
+                                executable(next) && !code.count(next) && !s.moved)
+                                sinks.insert(next);
                             unknownExit(s);
                             if (s.cell[wc] >= 0) jumpCells.insert(s.cell[wc]);
                             goto stop;
@@ -517,6 +594,11 @@ struct CodePointers {
                     if (y == 5) {                          // EX DE,HL
                         swap(s.r[D],s.r[H]);
                         swap(s.r[E],s.r[L]);
+                        swap(s.from[D],s.from[H]);
+                        swap(s.from[E],s.from[L]);
+                        swap(s.page[D],s.page[H]);
+                        swap(s.page[E],s.page[L]);
+                        swap(s.table[0],s.table[1]);
                         s.cell[0] = -1;
                         swap(s.sp[0],s.sp[DESLOT]);
                         continue;
@@ -560,8 +642,16 @@ struct CodePointers {
                 case 6:                                    // ALU A,n
                     alu(s,y,false,b[p+1],exact);
                     continue;
-                case 7:                                    // RST
-                    goto stop;
+                case 7: {                                  // RST
+                    // A vector that startup code fills from the image runs
+                    // the copy's source, as a CALL would.
+                    int t = copiedFrom(y*8);
+                    if (t < 0) goto stop;
+                    callRets.insert(next);
+                    push(s,next >> 8,next & 255);
+                    s.pc = t;
+                    continue;
+                }
                 }
                 break;
             }
@@ -614,24 +704,173 @@ struct CodePointers {
         return r;
     }
 
+    // Image bytes that startup code copies with LDIR to RAM outside the
+    // image, such as the RST vectors, as destination -> {source, length}.
+    // HL, DE and BC come from constant loads just before the LDIR, or from
+    // a list of {length, destination, bytes} records walked by the copy
+    // loop that initialized-data startup code uses.
+    map<int,pair<int,int>> copies;
+    size_t copiesFor = 0;
+
+    void noteCopies() {
+        if (copiesFor == code.size()) return;
+        copiesFor = code.size();
+        copies.clear();
+        auto add = [&](int dst, int src, int len) {
+            if (len > 0 && src >= origin && src+len <= limit &&
+                ((dst >= limit && dst+len <= 65536) || (dst >= 0 && dst+len <= origin)))
+                copies[dst] = {src,len};
+        };
+        static const Bytes records = {0xed,0xb0,0x4e,0x23,0x46,0x23,0x5e,0x23,0x56,0x23,
+                                      0x78,0xb1,0x20,0xf2};
+        for (auto it = code.begin(); it != code.end(); ++it) {
+            int pc = it->first;
+            if (b[pc] != 0xed || b[pc+1] != 0xb0) continue;
+            // LD HL,T / JR +2 / LDIR / record loop.
+            if (pc >= origin+5 && pc+int(records.size()) <= limit && b[pc-5] == 0x21 &&
+                b[pc-2] == 0x18 && b[pc-1] == 2 && code.count(pc-5) &&
+                equal(records.begin(),records.end(),b.begin()+pc)) {
+                for (int t = word(b,pc-4), n = 0; t+4 <= limit && n < 64; ++n) {
+                    int len = word(b,t);
+                    if (!len) break;
+                    add(word(b,t+2),t+4,len);
+                    t += 4+len;
+                }
+                continue;
+            }
+            // Up to three contiguous constant loads of BC, DE and HL.
+            array<int,3> v{-1,-1,-1};
+            auto p = it;
+            for (int n = 0; n < 3 && p != code.begin(); ++n) {
+                auto q = prev(p);
+                int op = b[q->first];
+                if (q->first + q->second.size != p->first || (op & 0xcf) != 1 || op == 0x31) break;
+                if (v[op >> 4] < 0) v[op >> 4] = word(b,q->first+1);
+                p = q;
+            }
+            if (v[0] >= 0 && v[1] >= 0 && v[2] >= 0) add(v[1],v[2],v[0]);
+        }
+    }
+
+    // The image address a copied RAM address holds, or -1.
+    int copiedFrom(int a) const {
+        auto it = copies.upper_bound(a);
+        if (it == copies.begin()) return -1;
+        --it;
+        int off = a - it->first;
+        return off < it->second.second ? it->second.first + off : -1;
+    }
+
+    // Whether v lies between the bytes of a decoded instruction.
+    bool inside(int v) const {
+        auto it = code.upper_bound(v);
+        return it != code.begin() && prev(it)->first < v &&
+               v < prev(it)->first + prev(it)->second.size;
+    }
+
+    // Whether RST n runs a routine that startup code copied from the image
+    // and that returns to the instruction after the RST, as a CALL does,
+    // without reading inline bytes there or taking its return address.
+    bool rstReturns(int n) {
+        noteCopies();
+        int t = copiedFrom(n);
+        if (t < 0) return false;
+        const Returns &r = returnsOf(t);
+        if (r.reads || r.unknown) return false;
+        return r.offsets.empty() ? !r.consumed : r.offsets.size() == 1 && r.offsets.count(0);
+    }
+
     // Walk from constant loads and cell loads in decoded code.
     set<int> run() {
         found.clear();
+        noteCopies();
+        noteWrites();
         for (const auto &[pc,ins] : code) {
             int p = pc, ixr = b[p] == 0xdd || b[p] == 0xfd;
             int op = b[p+ixr];
-            bool constant = (op & 0xcf) == 1 && (op != 0x31) && executable(word(b,p+ixr+1)) &&
-                            !code.count(word(b,p+ixr+1));
+            int k = word(b,p+ixr+1);
+            bool constant = (op & 0xcf) == 1 && (op != 0x31) &&
+                            ((executable(k) && !code.count(k)) || copiedFrom(k) >= 0);
             bool cellLoad = op == 0x2a || (op == 0xed && (b[p+1] & 0xcf) == 0x4b);
+            // Decoded code a constant names, such as a dispatcher whose
+            // address handlers keep in IY, is walked from its entry once.
+            if ((op & 0xcf) == 1 && op != 0x31 && code.count(k) && entries.insert(k).second)
+                for (int v : walk(k)) found.insert(v);
             if (!constant && !cellLoad) continue;
             for (int v : walk(pc)) found.insert(v);
         }
+        // A jumped-through cell holds what walks stored there or, when no
+        // decoded code stores to it, its initial value in the image, as
+        // for a function held in a global.
         for (int c : jumpCells) {
             auto it = stores.find(c);
-            if (it == stores.end()) continue;
-            for (int v : it->second)
-                if (executable(v) && !code.count(v)) found.insert(v);
+            if (it != stores.end()) {
+                for (int v : it->second)
+                    if (executable(v) && !code.count(v)) found.insert(v);
+                continue;
+            }
+            if (!executable(c) || !executable(c+1) || written.count(c) || written.count(c+1))
+                continue;
+            int v = word(b,c);
+            if (executable(v) && !code.count(v) && !inside(v)) found.insert(v);
         }
+        for (int t : tables)
+            for (int v : tableEntries(t))
+                if (!code.count(v)) found.insert(v);
+        // Each index of a split table whose two bytes form an address in
+        // the image. Bytes that decoded code stores to are not known.
+        for (auto [lo,hi] : splitTables)
+            for (int i = 0; i < 256; ++i) {
+                int a = lo+i, c = hi+i;
+                if (!executable(a) || !executable(c) || written.count(a) || written.count(c))
+                    continue;
+                int v = b[a] | b[c] << 8;
+                if (executable(v) && !code.count(v) && !inside(v)) found.insert(v);
+            }
         return found;
+    }
+
+    // The words of a table that code indexes and jumps through. A word is
+    // the image's own, or the constants walks stored there when the
+    // program fills the table at startup. The table ends before the next
+    // other address decoded code names as data, or at a word that is not
+    // an address in the image or that points inside a decoded instruction,
+    // so data after the table is not taken for code. A table in RAM that
+    // startup code copies from the image is read from its source bytes,
+    // up to the end of the copy.
+    vector<int> tableEntries(int t) const {
+        auto codeAddresses = [&](int a) {
+            auto it = stores.find(a);
+            if (it == stores.end() || it->second.empty()) return false;
+            for (int v : it->second) if (!executable(v)) return false;
+            return true;
+        };
+        int src = t, end = limit;
+        if (!executable(t)) {
+            src = copiedFrom(t);
+            if (src < 0) return {};
+            auto it = prev(copies.upper_bound(t));
+            end = it->first + it->second.second;
+        }
+        for (const auto &[pc,ins] : code) {
+            int p = pc + (b[pc] == 0xdd || b[pc] == 0xfd), op = b[p];
+            int a = -1;
+            if ((op & 0xcf) == 1 || op == 0x22 || op == 0x2a || op == 0x32 || op == 0x3a)
+                a = word(b,p+1);
+            else if (op == 0xed && (b[p+1] & 0xc7) == 0x43) a = word(b,p+2);
+            if (a > t && a < end && !codeAddresses(a)) end = a;
+            if (pc > t && pc < end) end = pc;   // decoded code after the table
+        }
+        vector<int> out;
+        for (int a = t; a+1 < end && out.size() < 256; a += 2) {
+            vector<int> words;
+            if (codeAddresses(a)) words.assign(stores.at(a).begin(),stores.at(a).end());
+            else words.push_back(word(b,src+(a-t)));
+            bool ok = true;
+            for (int v : words) ok = ok && executable(v) && !inside(v);
+            if (!ok) break;
+            out.insert(out.end(),words.begin(),words.end());
+        }
+        return out;
     }
 };

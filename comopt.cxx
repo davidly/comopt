@@ -243,7 +243,6 @@ bool consumesPC(const Bytes &b, int t, int end) {
     };
     if (at(t,{0xeb,0xe1,0x4e,0x23,0x46,0x23,0x78,0xb1}) || // Small-C switch
         at(t,{0x29,0x4d,0x44,0xed,0x52,0xda,-1,-1,0xe1,0x19,0xe5}) || // Modula-2
-        at(t,{0xe1,0x22,-1,-1,0x4e,0x23,0x46,0x23,0x5e,0x23,0x56}) || // Draco
         at(t,{0x2a,-1,-1,0x2b,0x70,0x2b,0x71,0x22,-1,-1,0xc1,0xc3}) || // threaded Forth
         at(t,{0xe3,0x7e,0x23,0xe3}) || // Nevada inline byte
         at(t,{0xe1,0x5e,0x23,0x56,0x23,0x7e,0x23}) ||
@@ -450,6 +449,7 @@ Lines disassemble(const string &image) {
     // Trace direct flow, then add entries proven by indirect jumps and
     // returns, until no new ones appear.
     CodePointers pointers(b,limit,code);
+    vector<pair<int,int>> rstStops;      // RST sites and the bytes after them
     for (int round = 0; ; ++round) {
     while (!todo.empty()) {
         int pc = todo.back();
@@ -488,7 +488,7 @@ Lines disassemble(const string &image) {
             }
             // Also protect potential indirect entries loaded as 16-bit constants.
             if ((b[pc] & 0xcf) == 1 && targetOK(word(b,pc+1)))
-                (turbo ? constants : labels).insert(word(b,pc+1));
+                constants.insert(word(b,pc+1));
             if (!turbo && (b[pc]==0x22 || b[pc]==0x32)) {
                 int addr=word(b,pc+1);
                 if (executable(addr)) protectedByte[addr]=true;
@@ -500,7 +500,12 @@ Lines disassemble(const string &image) {
             if (!turbo && b[pc]==0xcd && consumesPC(b,ins.target,limit)) break;
             if (ins.stop || (turbo && pc < start && next >= start)) break;
             // RST may dispatch inline bytecode (e.g. Pascal/MT).
-            if (!turbo && (b[pc]&0xc7)==0xc7) break;
+            // Unless startup code copies a routine that returns normally
+            // into the vector; check again once more code is known.
+            if (!turbo && (b[pc]&0xc7)==0xc7 && !pointers.rstReturns(b[pc]&0x38)) {
+                rstStops.emplace_back(pc,next);
+                break;
+            }
             // HI-TECH consumes one token. Resume at the following JR,
             // which can branch into the sequence before this CALL.
             if (!turbo && b[pc]==0xcd && executable(ins.target) && limit-ins.target>=5 &&
@@ -587,6 +592,9 @@ Lines disassemble(const string &image) {
         }
     }
         if (turbo || round == 16) break;
+        for (auto [p,n] : rstStops)
+            if (!used[n] && pointers.rstReturns(b[p]&0x38)) todo.push_back(n);
+        if (!todo.empty()) continue;
         for (int t : pointers.run())
             if (!used[t]) {
                 labels.insert(t);
@@ -595,9 +603,12 @@ Lines disassemble(const string &image) {
         if (todo.empty()) break;
     }
 
-    // Turbo Pascal never enters its own code between instruction bytes, so
-    // an integer constant that happens to point inside a decoded instruction
-    // is not an entry. Splitting that instruction would leave it as data.
+    // A 16-bit constant that points inside a decoded instruction is not an
+    // entry: Turbo Pascal never enters its own code between instruction
+    // bytes, and elsewhere such a constant is an integer or the operand of
+    // a skip trick such as LD DE,nn hiding LD A,n. Splitting that
+    // instruction would leave it as data. Real overlapping entries are
+    // found as jump targets and by the LD HL,nn / LD A,n check above.
     for (int q : constants) {
         auto it = code.upper_bound(q);
         bool inside = it != code.begin() && prev(it)->first < q &&

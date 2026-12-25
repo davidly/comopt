@@ -171,6 +171,49 @@ def main():
             ('rstarg', 'ff 1b 110400 c9'),
         ]:
             fixture(name, image, image, '-O2')
+        # A frame word incremented through HL. The tail overwrites HL, then
+        # A, then F, so all three are dead after the update. A RET straight
+        # after it returns flags to an unknown caller and blocks the rule.
+        load, store = 'dd6efb dd66fc', 'dd75fb dd74fc'
+        tail = '210000 7e b7 c9'
+        for name, image, expected in [
+            ('frminc', f'{load} 23 {store} {tail}',
+             f'dd34fb 2008 dd34fc 0000000000 {tail}'),
+            ('frmpost', f'{load} 23 {store} 2b 77 {tail}',
+             f'{load} dd34fb 2003 dd34fc 77 {tail}'),
+            ('frmdec', f'{load} 2b {store} {tail}',
+             f'dd7efb d601 dd77fb 3003 dd35fc {tail}'),
+            ('frmlive', f'{load} 23 {store} c9', f'{load} 23 {store} c9'),
+        ]:
+            fixture(name, image, expected, '-O2')
+        # Code reached only indirectly. Each image hides the frame word
+        # update behind one discovery rule, so the rewrite shows it decoded.
+        body = f'{load} 23 {store} {tail}'
+        fast = f'dd34fb 2008 dd34fc 0000000000 {tail}'
+        def at(a):
+            return f'{a & 255:02x}{a >> 8:02x}'
+        size = len(bytes.fromhex(body))
+        pages = lambda head, lo, hi: (head + '00' * (0x100 - len(bytes.fromhex(head))) +
+                                      lo + '00' * 255 + hi + '00' * 255)
+        for name, image, expected in [
+            # LD DE,return / PUSH DE / JP (HL) returns after the jump.
+            ('pushret', f'110501 d5 e9 {body}', f'110501 d5 e9 {fast}'),
+            # Startup copies a RET into RST 08h, so code follows the RST.
+            ('rstcopy', f'21{at(0x10c+size)} 110800 010100 edb0 cf {body} c9',
+             f'21{at(0x10c+size)} 110800 010100 edb0 cf {fast} c9'),
+            # A jumped-through cell no code stores to holds its image value.
+            ('gcell', f'2a{at(0x104+size)} e9 {body} 0401',
+             f'2a{at(0x104+size)} e9 {fast} 0401'),
+            # A table copied to RAM, indexed and jumped through.
+            ('ramtable', f'21{at(0x117+size)} 1100f0 010200 edb0 5f 1600 2100f0 19 7e 23 66 6f e9'
+                         f' {body} 1701',
+             f'21{at(0x117+size)} 1100f0 010200 edb0 5f 1600 2100f0 19 7e 23 66 6f e9'
+             f' {fast} 1701'),
+            # A dispatcher reading split low and high address byte pages.
+            ('split', pages(f'010601 c30601 1a 6f 2602 46 24 66 68 e9 {body}', '0f', '01'),
+             pages(f'010601 c30601 1a 6f 2602 46 24 66 68 e9 {fast}', '0f', '01')),
+        ]:
+            fixture(name, image, expected, '-O2')
         for version in (1, 2, 3):
             tp = Path(os.environ.get(f'TP{version}_DIR',
                                      COMPILERS / f'borland turbo pascal v{version}'))
