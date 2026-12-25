@@ -833,9 +833,10 @@ struct CodePointers {
     // The words of a table that code indexes and jumps through. A word is
     // the image's own, or the constants walks stored there when the
     // program fills the table at startup. The table ends before the next
-    // other address decoded code names as data, or at a word that is not
-    // an address in the image or that points inside a decoded instruction,
-    // so data after the table is not taken for code. A table in RAM that
+    // other address decoded code names as data, at a word that is not an
+    // address in the image or that points inside a decoded instruction, or
+    // at code one of its own entries names, so data after the table is not
+    // taken for code. A table in RAM that
     // startup code copies from the image is read from its source bytes,
     // up to the end of the copy.
     vector<int> tableEntries(int t) const {
@@ -861,15 +862,39 @@ struct CodePointers {
             if (a > t && a < end && !codeAddresses(a)) end = a;
             if (pc > t && pc < end) end = pc;   // decoded code after the table
         }
+        // Bytes of instructions reachable from the entries accepted so far,
+        // decoded ahead of the disassembler, which has not seen them yet.
+        // The table ends at a word one of those instructions overlaps.
+        set<int> covered, seen;
+        int budget = 4000;
+        auto cover = [&](int v) {
+            vector<int> work{v};
+            while (!work.empty() && budget > 0) {
+                int pc = work.back();
+                work.pop_back();
+                if (!executable(pc) || code.count(pc) || !seen.insert(pc).second) continue;
+                --budget;
+                Ins ins = decode(b,pc);
+                for (int k = 0; k < ins.size; ++k) covered.insert(pc+k);
+                if (ins.target >= 0) work.push_back(ins.target);
+                if (!ins.stop) work.push_back(pc+ins.size);
+            }
+        };
         vector<int> out;
         for (int a = t; a+1 < end && out.size() < 256; a += 2) {
+            if (src == t && (covered.count(a) || covered.count(a+1))) break;
             vector<int> words;
             if (codeAddresses(a)) words.assign(stores.at(a).begin(),stores.at(a).end());
             else words.push_back(word(b,src+(a-t)));
             bool ok = true;
             for (int v : words) ok = ok && executable(v) && !inside(v);
             if (!ok) break;
+            if (src == t) for (int v : words) cover(v);
             out.insert(out.end(),words.begin(),words.end());
+            // The table cannot run into code that one of its entries names,
+            // as for handlers placed right after it.
+            for (int v : words)
+                if (src == t && v > a && v < end) end = v;
         }
         return out;
     }

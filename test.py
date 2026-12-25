@@ -184,6 +184,26 @@ def main():
             ('frmdec', f'{load} 2b {store} {tail}',
              f'dd7efb d601 dd77fb 3003 dd35fc {tail}'),
             ('frmlive', f'{load} 23 {store} c9', f'{load} 23 {store} c9'),
+            # A static word incremented through HL, with the word after the
+            # code. The tail overwrites HL, A and F as above.
+            ('statjp', f'2a1101 23 221101 2b c30b01 {tail} 0000',
+             f'211101 34 2005 23 34 c30b01 {tail} 0000'),
+            ('statjr', f'2a1001 23 221001 c30a01 {tail} 0000',
+             f'211001 34 2004 23 34 1800 {tail} 0000'),
+            ('statpost', f'2a0e01 23 220e01 2b {tail} 0000',
+             f'210e01 34 2002 23 34 {tail} 0000'),
+            ('statlive', '2a0901 23 220901 2b c9 0000', '2a0901 23 220901 2b c9 0000'),
+            # jp z,exit / jp body becomes jp nz,body / jp exit when the body
+            # loops back to the test and the exit does not.
+            ('invert', '3e05 3d ca0c01 c30901 00 18f6 c9', '3e05 3d c20901 c30c01 00 18f6 c9'),
+            ('pushpop', 'e5 3e01 e1 c9', '3e01 0000 c9'),
+            ('pushlive', 'e5 210100 e1 c9', 'e5 210100 e1 c9'),
+            # A zero test through DE, then DE and F are overwritten.
+            ('zerotest', '110000 b7 ed52 c20901 110000 7e b7 c9',
+             '24 25 2005 2c 2d c20901 110000 7e b7 c9'),
+            ('zerojz', '110000 b7 ed52 ca0901 110000 7e b7 c9',
+             '24 25 2005 2c 2d ca0901 110000 7e b7 c9'),
+            ('zerolive', '110000 b7 ed52 c20901 c9', '110000 b7 ed52 c20901 c9'),
         ]:
             fixture(name, image, expected, '-O2')
         # Code reached only indirectly. Each image hides the frame word

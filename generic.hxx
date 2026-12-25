@@ -1175,8 +1175,53 @@ struct GenericPass {
 
     // Register effects for liveness. A partial flag update reads F, as in
     // the block pass. Index registers, SP and memory are not tracked.
-    enum { RA=1, RB=2, RC=4, RD=8, RE=16, RH=32, RL=64, RF=128 };
+    // RS stands for every flag except carry, for a rewrite that keeps only
+    // carry. A partial update such as ADD HL,rr passes them through.
+    // RY stands for the carry flag alone; ADD HL,rr does replace it.
+    enum { RA=1, RB=2, RC=4, RD=8, RE=16, RH=32, RL=64, RF=128, RS=256, RY=512 };
+    static bool carryRead(const string &s) {
+        auto sp = s.find(' ');
+        string name = s.substr(0,sp), args = sp == string::npos ? "" : s.substr(sp+1);
+        string cc = args.substr(0,args.find(','));
+        if ((name == "jp" || name == "jr" || name == "call" || name == "ret") &&
+            (cc == "c" || cc == "nc")) return true;
+        static const set<string> users = {"adc","sbc","rl","rr","rla","rra","ccf","daa"};
+        return users.count(name) || s == "push af" || s == "ex af,af'";
+    }
+    static bool carryWrite(const string &s) {
+        auto sp = s.find(' ');
+        string name = s.substr(0,sp);
+        static const set<string> setters = {"add","adc","sub","sbc","and","or","xor","cp",
+            "neg","scf","ccf","daa","rla","rra","rlca","rrca","rl","rr","rlc","rrc",
+            "sla","sra","srl","sll"};
+        return setters.count(name) || s == "pop af";
+    }
     enum Flow { NEXT, JUMP, BRANCH, CALL, CCALL, RET, CRET, UNKNOWN };
+    // Reads of a flag other than carry: conditions other than C and NC,
+    // DAA and any instruction that saves or swaps F.
+    static bool signRead(const string &s) {
+        auto sp = s.find(' ');
+        string name = s.substr(0,sp), args = sp == string::npos ? "" : s.substr(sp+1);
+        string cc = args.substr(0,args.find(','));
+        if ((name == "jp" || name == "jr" || name == "call" || name == "ret") &&
+            condition(cc) && cc != "c" && cc != "nc") return true;
+        return s == "daa" || s == "push af" || s == "ex af,af'";
+    }
+    // Instructions that set S, Z, H, P/V and N regardless of their old values.
+    static bool signWrite(const string &s) {
+        auto sp = s.find(' ');
+        string name = s.substr(0,sp), args = sp == string::npos ? "" : s.substr(sp+1);
+        static const set<string> alu = {"add","adc","sub","sbc","and","or","xor","cp",
+            "rl","rr","rlc","rrc","sla","sra","srl","sll"};
+        if (s == "neg" || s == "pop af") return true;
+        if (alu.count(name))
+            return name != "add" || !(args.rfind("hl,",0) == 0 || args.rfind("ix,",0) == 0 ||
+                                      args.rfind("iy,",0) == 0);
+        if (name == "inc" || name == "dec")
+            return !(args == "bc" || args == "de" || args == "hl" || args == "sp" ||
+                     args == "ix" || args == "iy");
+        return false;
+    }
     static int reg8(const string &s) {
         static const map<string,int> names = {{"a",RA},{"b",RB},{"c",RC},{"d",RD},
             {"e",RE},{"h",RH},{"l",RL},{"bc",RB|RC},{"de",RD|RE},{"hl",RH|RL},
@@ -1325,6 +1370,19 @@ struct GenericPass {
             int read, write;
             string dest;
             Flow f = effects(code[st.i].op,read,write,dest);
+            // OR A or AND A only clears carry for an SBC or ADC that then
+            // replaces every flag, so the value of A does not matter. A keeps
+            // its old value, so it is not written either.
+            const string &cur = code[st.i].op, nxt = op(st.i+1);
+            if ((cur == "or a" || cur == "and a") &&
+                (nxt.rfind("sbc hl,",0) == 0 || nxt.rfind("adc hl,",0) == 0)) {
+                read &= ~RA;
+                write &= ~RA;
+            }
+            if (signRead(cur)) read |= RS;
+            if (signWrite(cur)) write |= RS;
+            if (carryRead(cur)) read |= RY;
+            if (carryWrite(cur)) write |= RY;
             if (f == UNKNOWN || (read & st.mask)) return false;
             st.mask &= ~write;
             auto fall = [&](State s) {
@@ -1416,6 +1474,155 @@ struct GenericPass {
         return 0;
     }
 
+    // Signed displacement of a JR at pc, with length 2, to the label t.
+    bool shortReach(int pc, const string &t) const {
+        auto it = targets.find(t);
+        if (it == targets.end()) return false;
+        int d = code[it->second].pc - (pc+2);
+        return d >= -128 && d <= 127;
+    }
+
+    // A static word incremented through HL, as for i++ at the end of a
+    // loop body:  ld hl,(v) / inc hl / ld (v),hl [/ dec hl] [/ jp L]
+    // When HL and all flags but carry are dead afterwards, increment in place:
+    //   ld hl,v / inc (hl) / jr nz,L / inc hl / inc (hl) / jp|jr L
+    // 33 T-states instead of 48-54 when the low byte does not wrap. Without
+    // a jump, the DEC HL that restores the old value supplies the byte for
+    // the high increment. Without DEC HL, a target that reloads v is left
+    // to storedEdge, which skips that reload instead.
+    size_t staticWord(size_t i) {
+        string s = op(i);
+        if (s.size() != 14 || s.compare(0,7,"ld hl,(") != 0 || s.back() != ')') return 0;
+        string addr = s.substr(6), value = s.substr(7,6);
+        if (!match(i+1,{"inc hl","ld "+addr+",hl"})) return 0;
+        size_t k = i+3;
+        bool post = op(k) == "dec hl";
+        if (post) ++k;
+        string j = op(k), dest = j.size() == 8 && j.compare(0,4,"jp L") == 0 ? j.substr(3) : "";
+        int pc = code[i].pc;
+        if (!dest.empty()) {
+            auto t = targets.find(dest);
+            if (t == targets.end() || (!post && op(t->second) == s)) return 0;
+            int bytes = post ? 11 : 10;
+            if (!window(i,k-i+1,bytes) || !shortReach(pc+4,dest) ||
+                (!post && !shortReach(pc+8,dest)) || !deadAt(k,RH|RL|RS)) return 0;
+            replace(i,k-i+1,"static word increment",{"ld hl,"+value,"inc (hl)",
+                "jr nz,"+dest,"inc hl","inc (hl)",(post ? "jp " : "jr ")+dest});
+            return k-i+1;
+        }
+        if (!post || !window(i,4,8) || !deadAt(k,RH|RL|RS)) return 0;
+        string skip = "SW"+hex4(pc);
+        replace(i,4,"static word increment",{"ld hl,"+value,"inc (hl)","jr nz,"+skip,
+            "inc hl","inc (hl)",skip+":"});
+        return 4;
+    }
+
+    // Instructions on the shortest path from code[from] to code[goal],
+    // following both edges of a branch and stepping over calls, or -1.
+    int distance(size_t from, size_t goal, int limit = 400) const {
+        map<size_t,int> dist{{from,0}};
+        deque<size_t> work{from};
+        while (!work.empty()) {
+            size_t k = work.front();
+            work.pop_front();
+            int d = dist[k];
+            if (k == goal) return d;
+            if (d >= limit) continue;
+            auto add = [&](size_t n) {
+                if (n < code.size() && dist.emplace(n,d+1).second) work.push_back(n);
+            };
+            const string &s = code[k].op;
+            auto sp = s.find(' ');
+            string name = s.substr(0,sp), arg = sp == string::npos ? "" : s.substr(sp+1);
+            string to = arg.size() >= 5 ? arg.substr(arg.size()-5) : "";
+            auto t = to.size() == 5 && to[0] == 'L' ? targets.find(to) : targets.end();
+            bool cond = arg.find(',') != string::npos;
+            if (name == "jp" || name == "jr" || name == "djnz") {
+                if (t == targets.end()) continue;
+                add(t->second);
+                if (cond || name == "djnz") add(k+1);
+            } else if (s == "ret" || s == "reti" || s == "retn" || s == "halt") {
+                continue;
+            } else add(k+1);
+        }
+        return -1;
+    }
+
+    // jp cc,exit / jp body costs an extra jump on every loop iteration.
+    // Both jumps keep their sizes when swapped, so branch to the target
+    // that returns here and fall through to the exit.
+    bool invertLoop(size_t i) {
+        static const map<string,string> inverse = {{"nz","z"},{"z","nz"},{"nc","c"},
+            {"c","nc"},{"po","pe"},{"pe","po"},{"p","m"},{"m","p"}};
+        string a = op(i), b = op(i+1);
+        if (a.size() < 9 || b.size() != 8 || (a[1] != 'p' && a[1] != 'r') ||
+            (b.compare(0,4,"jp L") != 0 && b.compare(0,4,"jr L") != 0)) return false;
+        auto comma = a.find(',');
+        if (a[0] != 'j' || a[2] != ' ' || comma == string::npos) return false;
+        string cc = a.substr(3,comma-3), x = a.substr(comma+1), y = b.substr(3);
+        auto inv = inverse.find(cc);
+        if (inv == inverse.end() || x.size() != 5 || x[0] != 'L' || x == y ||
+            !window(i,2,code[i+2].pc-code[i].pc) || edited.count(i) || edited.count(i+1))
+            return false;
+        auto tx = targets.find(x), ty = targets.find(y);
+        if (tx == targets.end() || ty == targets.end()) return false;
+        // Require a short loop and an exit that does not come back soon.
+        // An IF whose two arms both rejoin the loop is left alone.
+        int dy = distance(ty->second,i);
+        if (dy < 0 || dy > 64) return false;
+        int dx = distance(tx->second,i);
+        if (dx >= 0 && dx < 2*dy) return false;
+        string first = b.substr(0,2), second = a.substr(0,2);
+        int pc = code[i].pc, mid = pc + (first == "jp" ? 3 : 2);
+        if (first == "jr" && (inv->second.size() > 2 || inv->second[0] == 'p' ||
+            inv->second[0] == 'm' || !shortReach(pc,y))) return false;
+        if (second == "jr" && !shortReach(mid,x)) return false;
+        replace(i,2,"loop branch inversion",{first+" "+inv->second+","+y,second+" "+x});
+        return true;
+    }
+
+    // push rr / one instruction that leaves rr and the stack alone / pop rr.
+    // Only register and immediate operands, so no memory can alias the
+    // stack slot. The two padding NOPs cost 8 T-states instead of 21.
+    size_t quietPush(size_t i) {
+        string s = op(i);
+        if (s != "push hl" && s != "push de" && s != "push bc") return 0;
+        string pair = s.substr(5), x = op(i+1);
+        int read, write;
+        string dest;
+        if (op(i+2) != "pop "+pair || x.find('(') != string::npos || x.find("sp") != string::npos ||
+            x.rfind("push",0) == 0 || x.rfind("pop",0) == 0 ||
+            effects(x,read,write,dest) != NEXT || (write & reg8(pair)) ||
+            !window(i,3,code[i+3].pc-code[i].pc)) return 0;
+        replace(i,3,"redundant push",{x,"nop","nop"});
+        return 3;
+    }
+
+    // ld de,0 / or a / sbc hl,de / jp|jr z|nz,L leaves HL unchanged and only
+    // tests it for zero. Test each byte with INC/DEC instead, leaving A,
+    // DE and carry alone. Z matches on both edges; the other flags, DE
+    // (zero before) and carry (clear before) must be dead after both.
+    //   inc h / dec h / jr nz,L|skip / inc l / dec l / jp|jr z|nz,L / skip:
+    size_t zeroTest(size_t i) {
+        if (op(i) != "ld de,00000h" || (op(i+1) != "or a" && op(i+1) != "and a") ||
+            op(i+2) != "sbc hl,de") return 0;
+        string j = op(i+3);
+        if (!(j.rfind("jp z,L",0) == 0 || j.rfind("jp nz,L",0) == 0 ||
+              j.rfind("jr z,L",0) == 0 || j.rfind("jr nz,L",0) == 0)) return 0;
+        string dest = j.substr(j.size()-5);
+        bool nz = j[3] == 'n';
+        int pc = code[i].pc, bytes = j[1] == 'p' ? 9 : 8;
+        auto t = targets.find(dest);
+        if (t == targets.end() || !window(i,4,bytes) ||
+            (nz && !shortReach(pc+2,dest)) || (j[1] == 'r' && !shortReach(pc+6,dest)) ||
+            !deadAt(i+4,RD|RE|RS|RY) || !deadAt(t->second,RD|RE|RS|RY)) return 0;
+        string skip = "ZT"+hex4(pc);
+        Lines body = {"inc h","dec h","jr nz,"+(nz ? dest : skip),"inc l","dec l",j};
+        if (!nz) body.push_back(skip+":");
+        replace(i,4,"zero test",body);
+        return 4;
+    }
+
     void run() {
         for (size_t i = 0; i < code.size();) {
             auto s = op(i);
@@ -1445,6 +1652,9 @@ struct GenericPass {
             if (s=="ld b,011h") n=booth(i);
             if (s.rfind("ld (0",0)==0) n=forwardWord(i);
             if (s.rfind("ld l,(i",0)==0) n=frameWord(i);
+            if (!n && s.rfind("ld hl,(0",0)==0) n=staticWord(i);
+            if (!n && s.rfind("push ",0)==0) n=quietPush(i);
+            if (!n && s=="ld de,00000h") n=zeroTest(i);
             if (n) { i+=n; continue; }
             if (s.rfind("ld hl,0",0)==0 && carriedWord(i)) { i+=2; continue; }
             if (s.rfind("ld (0",0)==0 && storedEdge(i)) { i+=2; continue; }
@@ -1476,6 +1686,7 @@ struct GenericPass {
             if (s.rfind("call L",0)==0 || s.rfind("ld hl,0",0)==0) n = fetchOperand(i);
             if (!n && s.rfind("ld b,0",0)==0) n = shift(i);
             if (n) { i += n; continue; }
+            if (invertLoop(i)) { i += 2; continue; }
             if (skipReload(i) || branch(i)) { ++i; continue; }
 
             if (s == "push hl" && (op(i+5)=="inc hl" || op(i+5)=="dec hl") &&
