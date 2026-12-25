@@ -198,6 +198,14 @@ def main():
             ('invert', '3e05 3d ca0c01 c30901 00 18f6 c9', '3e05 3d c20901 c30c01 00 18f6 c9'),
             ('pushpop', 'e5 3e01 e1 c9', '3e01 0000 c9'),
             ('pushlive', 'e5 210100 e1 c9', 'e5 210100 e1 c9'),
+            # push hl / pop de copies HL to DE. With code between that
+            # overwrites HL first, EX DE,HL moves the value at the push.
+            ('stackcopy', 'e5 d1 c9', '54 5d c9'),
+            ('stackex', 'e5 210d00 09 7e 23 66 6f d1 19 c9',
+             'eb 210d00 09 7e 23 66 6f 00 19 c9'),
+            ('stacklive', 'e5 7e 210000 d1 19 c9', 'e5 7e 210000 d1 19 c9'),
+            ('stackmem', 'e5 210000 77 d1 19 c9', 'e5 210000 77 d1 19 c9'),
+            ('stackuse', 'e5 210000 7b d1 19 c9', 'e5 210000 7b d1 19 c9'),
             # A zero test through DE, then DE and F are overwritten.
             ('zerotest', '110000 b7 ed52 c20901 110000 7e b7 c9',
              '24 25 2005 2c 2d c20901 110000 7e b7 c9'),

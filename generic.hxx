@@ -1606,6 +1606,55 @@ struct GenericPass {
         return 3;
     }
 
+    // push hl ... pop de (or push de ... pop hl) copies one pair into the
+    // other through the stack. Adjacent, two register loads do it in 8
+    // T-states instead of 21. Otherwise EX DE,HL at the push moves the value
+    // into the destination early, when the code between leaves that pair and
+    // the stack alone, writes no memory (so it cannot change the slot), and
+    // the pushed pair is overwritten before it is read again. The pop
+    // becomes a NOP: 8 T-states instead of 21.
+    size_t exchangePush(size_t i) {
+        static const map<string,Lines> adjacent = {
+            {"push hl/pop de",{"ld d,h","ld e,l"}},{"push hl/pop bc",{"ld b,h","ld c,l"}},
+            {"push de/pop hl",{"ld h,d","ld l,e"}},{"push de/pop bc",{"ld b,d","ld c,e"}},
+            {"push bc/pop hl",{"ld h,b","ld l,c"}},{"push bc/pop de",{"ld d,b","ld e,c"}}};
+        string s = op(i);
+        auto a = adjacent.find(s+"/"+op(i+1));
+        if (a != adjacent.end()) {
+            if (i+2 >= code.size() || edited.count(i+1) || !window(i,2,2)) return 0;
+            replace(i,2,"stack copy",a->second);
+            return 2;
+        }
+        if (s != "push hl" && s != "push de") return 0;
+        string from = s.substr(5), to = from == "hl" ? "de" : "hl";
+        static const set<string> alu = {"add","adc","sub","sbc","and","or","xor","cp"};
+        size_t k = i+1;
+        for (;; ++k) {
+            if (k >= code.size() || k > i+12) return 0;
+            string x = op(k);
+            if (x == "pop "+to) break;
+            int read, write;
+            string dest;
+            size_t paren = x.find('('), comma = x.find(','), space = x.find(' ');
+            string name = x.substr(0,space);
+            // Memory may only be read: a load into a register or an ALU source.
+            if (paren != string::npos &&
+                !((name == "ld" && comma != string::npos && paren > comma) || alu.count(name)))
+                return 0;
+            if (x.find("sp") != string::npos || name == "push" || name == "pop" ||
+                name == "ex" || name == "exx" || effects(x,read,write,dest) != NEXT ||
+                ((read|write) & reg8(to))) return 0;
+        }
+        for (size_t j = i+1; j <= k; ++j) if (edited.count(j)) return 0;
+        if (k == i+1 || k+1 >= code.size() || !window(i,k-i+1,code[k+1].pc-code[i].pc) ||
+            !deadAt(i+1,reg8(from))) return 0;
+        Lines body = {"ex de,hl"};
+        for (size_t j = i+1; j < k; ++j) body.push_back(op(j));
+        body.push_back("nop");
+        replace(i,k-i+1,"stack exchange",body);
+        return k-i+1;
+    }
+
     // A signed comparison helper, called with a constant in DE:
     //   ex de,hl / ld a,h / xor d / jp p,same / ld a,r / or a / ret p / scf / ret
     // returns carry for HL > K (same: ld a,h / cp d ...) or HL < K
@@ -1789,6 +1838,12 @@ struct GenericPass {
                 continue;
             }
             ++i;
+        }
+        // Stack copies last: their windows would hide code from the
+        // liveness checks of the rules above.
+        for (size_t i = 0; i < code.size();) {
+            size_t n = edited.count(i) ? 0 : exchangePush(i);
+            i += n ? n : 1;
         }
         src.erase(remove(src.begin(),src.end(),""),src.end());
         for (const auto &item : stats) cerr << item.first << ": " << item.second << "\n";
