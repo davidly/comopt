@@ -562,3 +562,7 @@ Microsoft FORTRAN and SuperSoft Ada SIEVE go from fully undecoded to
 fully decoded, and Arnor BCPL SIEVE to 1.5% undecoded. Executed addresses that land inside a
 decoded instruction, a sign of misdecoded data, fell from 71 benchmarks
 to 26.
+
+## License
+
+[MIT License](LICENSE)
