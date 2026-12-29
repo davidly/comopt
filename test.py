@@ -161,6 +161,35 @@ def fixture(name, image, expected, *args):
     assert (Path(name)/'FAST.COM').read_bytes() == bytes.fromhex(expected), name
 
 
+def check_profile():
+    """-O3 -g lays out branches by their measured counts."""
+    # A loop that takes its middle branch once or on every pass but one.
+    image = bytes.fromhex('0600 210030 7e feXX da0f01 23 c31001 2b 34 05 c20201 7a b7 c9'.replace('XX', '05'))
+    Path('PROF.COM').write_bytes(image)
+    run(COMOPT, 'PROF.COM', 'PROF.MAC')
+    # Addresses of the instructions, from the listing's comments.
+    code = re.findall(r'^\t([^\t;]+)\t;([0-9A-F]{4})\r?$', Path('PROF.MAC').read_text(), re.M)
+    results = []
+    for taken in (1, 255):
+        rows = ['pc,count,runs,taken,asm']
+        for text, pc in code:
+            text = text.replace(',', ', ')
+            jump = taken if text.startswith('jp c') else 255 if text.startswith('jp nz') else 0
+            rows.append(f'{int(pc, 16)},4000,256,{jump},{text}')
+        Path('PROF.CSV').write_text('\n'.join(rows)+'\n')
+        run(COMOPT, '-O3', '-g:PROF.CSV', 'PROF.MAC', 'OUT.MAC')
+        out = Path('OUT.MAC').read_text()
+        assert ';ran 256 took' in out, out
+        results.append(re.sub(r'\t;.*', '', out))
+    assert results[0] != results[1]
+    for text, message in [('pc,count,asm\n256,4,nop\n', b'no run counts'),
+                          ('pc,count,runs,taken,asm\n256,4,1,2,nop\n', b'bad profile line'),
+                          ('pc,count,runs,taken,asm\n', b'profile is empty')]:
+        Path('PROF.CSV').write_text(text)
+        p = subprocess.run([COMOPT, '-O3', '-g:PROF.CSV', 'PROF.MAC', 'OUT.MAC'], capture_output=True)
+        assert p.returncode and message in p.stderr, p.stderr
+
+
 def main():
     build_comopt()
     with TemporaryDirectory() as d, leaving_scratch():
@@ -595,6 +624,7 @@ end.
                             ('POINTER', '110701 cd1001 c9 7e 23 05 c20701 7a b7 c9 ebe9'),
                             ('INBYTES', '0608 cd1201 41 42 05 c20201 7a b7 c9 0000 e3 7e 23 e3 c9')]:
             fixture(name, image, image, '-O3')
+        check_profile()
         reject_unsafe_inputs()
         print('Round-trip, runtime, output and peephole checks passed.')
 

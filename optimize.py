@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reassemble a listing before trusting the optimized version.
 
-usage: optimize.py [-O2|-O3] input.com new-output-directory
+usage: optimize.py [-O2|-O3 [-g:profile.csv]] input.com new-output-directory
 
 comopt writes BASE.MAC from the COM image. M80 and L80 rebuild it, and the
 result must match the input byte for byte. comopt then writes FAST.MAC, which
@@ -94,7 +94,7 @@ def comopt(*args):
         raise Failure('')
 
 
-def optimize(source, output, mode='-O'):
+def optimize(source, output, mode='-O', profile=None):
     source = Path(source).resolve()
     input_size = source.stat().st_size
     tools = m80_dir()
@@ -110,7 +110,8 @@ def optimize(source, output, mode='-O'):
         if source.read_bytes() != (work/'BASE.COM').read_bytes():
             raise Failure('%s %s differ\n' % (source, work/'BASE.COM'))
         shutil.copyfile(work/'BASE.COM', output/'BASE.COM')
-        comopt(mode, work/'BASE.MAC', work/'FAST.MAC')
+        comopt(mode, *(['-g:%s' % Path(profile).resolve()] if profile else []),
+               work/'BASE.MAC', work/'FAST.MAC')
         shutil.copyfile(work/'FAST.MAC', output/'FAST.MAC')
         assemble(work, 'FAST', input_size, mode)
         shutil.copyfile(work/'FAST.COM', output/'FAST.COM')
@@ -121,11 +122,15 @@ def main(argv):
     if argv[:1] in (['-O2'], ['-O3']):
         mode = argv[0]
         argv = argv[1:]
+    profile = None
+    if mode == '-O3' and argv and argv[0].startswith('-g:') and argv[0][3:]:
+        profile = argv[0][3:]
+        argv = argv[1:]
     if len(argv) != 2:
-        sys.stderr.write('usage: %s [-O2|-O3] input.com new-output-directory\n' % Path(sys.argv[0]).name)
+        sys.stderr.write('usage: %s [-O2|-O3 [-g:profile.csv]] input.com new-output-directory\n' % Path(sys.argv[0]).name)
         return 1
     try:
-        optimize(argv[0], argv[1], mode)
+        optimize(argv[0], argv[1], mode, profile)
     except Failure as e:
         sys.stderr.write(str(e))
         return 1

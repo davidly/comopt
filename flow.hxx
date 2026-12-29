@@ -31,6 +31,7 @@ struct FlowPass {
         bool pinned = false, frozen = false, open = false;
         int depth = 0;                // loop nesting
         bool dataNext = false;        // falls into data
+        double runs = 0, p = -1;      // from the profile; p < 0 if unknown
     };
 
     Lines &src;
@@ -38,7 +39,34 @@ struct FlowPass {
     map<string,int> stats;
     int changed = 0, savedCalls = 0;
 
+    // What ntvcm -g recorded for each address. A profile only affects which
+    // rewrites are chosen, so a wrong one costs speed and nothing else.
+    struct Count { double runs = 0, taken = 0; string text; };
+    map<int,Count> profile;
+
     explicit FlowPass(Lines &lines) : src(lines) {}
+
+    void load(istream &in) {
+        string line;
+        getline(in,line);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line != "pc,count,runs,taken,asm")
+            throw runtime_error("the profile has no run counts: write it with a current ntvcm -g:<file>");
+        while (getline(in,line)) {
+            Count c;
+            int pc = 0;
+            double cycles = 0;
+            char a = 0, b = 0, d = 0, e = 0;
+            istringstream f(line);
+            if (!(f >> pc >> a >> cycles >> b >> c.runs >> d >> c.taken >> e) || a != ',' || b != ',' || d != ',' ||
+                e != ',' || pc < 0 || pc > 65535 || c.runs < 0 || c.taken < 0 || c.taken > c.runs)
+                throw runtime_error("bad profile line: "+line);
+            getline(f,c.text);
+            if (!c.text.empty() && c.text.back() == '\r') c.text.pop_back();
+            profile[pc] = c;
+        }
+        if (profile.empty()) throw runtime_error("the profile is empty");
+    }
 
     // A 16-bit value is a base plus an offset; base 0 is the constant zero.
     // A byte value is a number that stands for one expression, so equal
@@ -115,7 +143,7 @@ struct FlowPass {
 
     // ---- Reading the listing ------------------------------------------
 
-    struct Item { Op op; int pc; size_t line; bool split = false, pin = false, freeze = false, open = false, solid = false; bool afterData = false; };
+    struct Item { Op op; int pc; size_t line; bool split = false, pin = false, freeze = false, open = false, solid = false; bool afterData = false; double runs = -1, taken = 0; };
     vector<Item> items;
     map<int,int> at;                  // address to item
     map<string,int> labelPC;
@@ -580,6 +608,12 @@ struct FlowPass {
             if (!z80::parse(t,it.op)) return false;
             it.pc = pc;
             it.line = i;
+            auto ran = s.find("\t;ran ");      // counts this pass left on lines it moved
+            if (ran != string::npos) {
+                char *end;
+                it.runs = strtod(s.c_str()+ran+6,&end);
+                if (string(end).rfind(" took ",0) == 0) it.taken = strtod(end+6,nullptr);
+            }
             if (afterData) it.split = it.pin = it.open = it.afterData = true;
             afterData = false;
             at[pc] = int(items.size());
@@ -716,11 +750,13 @@ struct FlowPass {
             }
             Block &b = blocks.back();
             b.frozen |= x.freeze;
+            if (b.size == 0) b.runs = x.runs;
             b.size += x.op.size;
             b.last = x.line;
             const Op &o = x.op;
             if (!o.control) { b.ops.push_back(o); continue; }
             b.end = o;
+            if (x.runs > 0) b.p = x.taken/x.runs;
             if (o.name == "djnz") b.term = Djnz;
             else if (o.text == "ret") b.term = Ret;
             else if (o.name == "ret") b.term = CondRet;
@@ -741,6 +777,17 @@ struct FlowPass {
             if (b.target >= 0) ++preds[b.target];
             if (b.next >= 0) ++preds[b.next];
             for (auto &o : b.ops) if (o.name == "call") o.callee = find(o);
+        }
+        if (!profile.empty()) {
+            double all = 0, odd = 0;
+            for (auto &b : blocks) if (b.runs < 0) {
+                bool exact = count(b);
+                all += b.runs*b.size;
+                if (!exact) odd += b.runs*b.size;
+            }
+            if (fresh && (all <= 0 || odd > 0.02*all))
+                cerr << "warning: " << int(all > 0 ? 100*odd/all : 100) << "% of the profile does not match."
+                        " Profile the -O2 build of this program.\n";
         }
         // Charge a call for the whole trip, so inlining shows its gain.
         for (auto &b : blocks) for (auto &o : b.ops)
@@ -781,14 +828,50 @@ struct FlowPass {
             if (l.second-l.first < 200) for (int i = l.first; i <= l.second; ++i) ++blocks[i].depth;
     }
 
-    static double weight(int depth) {
-        static const double w[] = {1,8,64,512,4096};
-        return w[min(depth,4)];
+    // Look up a block. An earlier pass may have rewritten it since the
+    // profile was taken. Then the counts give its rough weight, and its
+    // branch stays unknown.
+    bool count(Block &b) const {
+        b.runs = 0;
+        b.p = -1;
+        int pc = b.pc;
+        bool exact = true;
+        const Count *last = nullptr;
+        auto see = [&](const Op &o) {
+            auto it = profile.find(pc);
+            last = it == profile.end() ? nullptr : &it->second;
+            exact = exact && last && last->text.substr(0,last->text.find(' ')) == o.name;
+            pc += o.size;
+        };
+        for (const auto &o : b.ops) see(o);
+        if (b.term != Fall) see(b.end);
+        int n = 0;
+        for (auto it = profile.lower_bound(b.pc); it != profile.end() && it->first < b.pc+b.size; ++it, ++n)
+            b.runs = max(b.runs,it->second.runs);
+        exact = exact && n == int(b.ops.size())+(b.term != Fall);
+        if (!exact || !last || last->runs <= 0) return exact || !n;
+        if (b.term == Djnz) b.p = last->taken/last->runs;
+        if (b.term != Cond && b.term != CondRet) return true;
+        // The same condition, or the opposite one after a branch inversion.
+        string t = last->text.substr(b.end.name.size());
+        t = t.substr(0,t.find(','));
+        t.erase(remove(t.begin(),t.end(),' '),t.end());
+        double p = last->taken/last->runs;
+        if (t == b.end.cond) b.p = p;
+        else if (z80::isCond(t) && inverse(t) == b.end.cond) b.p = 1-p;
+        return true;
     }
-
-    // Probability that the branch at the end of block i is taken.
+    // How often a block runs. Without a profile, or for code it did not
+    // reach, estimate from the loop nesting.
+    double weight(int i) const {
+        static const double w[] = {1,8,64,512,4096};
+        double guess = w[min(blocks[i].depth,4)];
+        return profile.empty() ? guess : blocks[i].runs+0.02*guess;
+    }
+    bool known(int i) const { return blocks[i].runs > 0 && blocks[i].p >= 0; }
     double taken(int i) const {
         const Block &b = blocks[i];
+        if (known(i)) return b.p;
         if (b.term == Djnz) return 0.9;
         int t = b.target, f = b.next;
         if (b.term == CondRet) return b.depth ? 0.1 : 0.4;
@@ -1602,6 +1685,7 @@ struct FlowPass {
         int target, next;           // block numbers, as in Block
         bool relative;              // the original branch was relative
         double w, p;                // weight and probability of the branch
+        bool known;                 // the probability was measured
     };
     struct Layout {
         bool fits = false;
@@ -1710,7 +1794,7 @@ struct FlowPass {
         for (int round = 0; round < 2; ++round)
             for (size_t k = 0; k < slots.size(); ++k) for (size_t j = 0; j < slots[k].tail.size(); ++j) {
                 Branch &b = slots[k].tail[j];
-                if (b.op == "jp" && b.canShort && !b.shortForm && !b.cond.empty() && b.p < 0.45 && reach(k,j,0)) shrink(k,j);
+                if (b.op == "jp" && b.canShort && !b.shortForm && !b.cond.empty() && b.p < (slots[k].piece->known ? 0.6 : 0.45) && reach(k,j,0)) shrink(k,j);
             }
         while (total > room) {
             double least = 1e30;
@@ -1761,27 +1845,39 @@ struct FlowPass {
         out.cost += out.padding;
         set<int> used;
         for (const auto &s : slots) for (const auto &b : s.tail) if (b.target >= 0) used.insert(b.target);
+        const string nop = profile.empty() ? "\tnop" : "\tnop\t;ran 0";
         auto padding = [&](bool executed) {
             if (!pad) return;
             int n = pad;
             if (executed && n > 3) {
                 string skip = unique('X',base);
                 out.text.push_back("\tjr "+skip);
-                for (n -= 2; n; --n) out.text.push_back("\tnop");
+                for (n -= 2; n; --n) out.text.push_back(nop);
                 out.text.push_back(skip+":");
-            } else while (n--) out.text.push_back("\tnop");
+            } else while (n--) out.text.push_back(nop);
         };
         for (size_t k = 0; k < slots.size(); ++k) {
             const Piece &x = *slots[k].piece;
             const Block &b = blocks[x.block];
             if (!b.labels.empty() && (b.pinned || used.count(x.block))) for (const auto &l : b.labels) out.text.push_back(l+":");
             else if (used.count(x.block)) out.text.push_back(nameOf(x.block,true)+":");
-            for (const auto &o : x.ops) out.text.push_back("\t"+o.text);
+            auto note = [&](double runs, double p) {
+                if (profile.empty()) return;
+                char c[80];
+                snprintf(c,sizeof c,"\t;ran %.0f",runs);
+                out.text.back() += c;
+                if (p < 0) return;
+                snprintf(c,sizeof c," took %.0f",runs*p);
+                out.text.back() += c;
+            };
+            for (const auto &o : x.ops) { out.text.push_back("\t"+o.text); note(b.runs,-1); }
             for (const auto &t : slots[k].tail) {
                 if (t.op == "stop") out.text.push_back("\t"+b.end.text);
                 else if (t.op == "ret") out.text.push_back(t.cond.empty() ? "\tret" : "\tret "+t.cond);
                 else out.text.push_back("\t"+string(t.op == "djnz" ? "djnz" : t.shortForm ? "jr" : "jp")+" "+
                                         (t.cond.empty() ? "" : t.cond+",")+nameOf(t.target,where.count(t.target)));
+                double runs = b.runs*(t.second ? t.w/max(x.w,1e-9) : 1);
+                note(runs,x.known && (!t.cond.empty() || t.op == "djnz") ? t.p : -1);
             }
             if (int(k) == hole) padding(false);
         }
@@ -1791,7 +1887,7 @@ struct FlowPass {
     }
 
     // Join blocks along their most frequent edges so that these fall through.
-    vector<int> chain(const vector<Piece> &pieces, int after) const {
+    vector<int> chain(const vector<Piece> &pieces, int after, double either) const {
         struct Edge { double w; int from, to; bool natural; };
         vector<Edge> edges;
         map<int,int> index;
@@ -1807,7 +1903,7 @@ struct FlowPass {
             const Piece &x = pieces[i];
             if (x.term == Fall) add(i,x.next,x.w);
             if (x.term == Jump) add(i,x.target,x.w);
-            if (x.term == Cond) { add(i,x.target,x.w*x.p); add(i,x.next,x.w*(1-x.p)); }
+            if (x.term == Cond) { add(i,x.target,either*x.w*x.p); add(i,x.next,either*x.w*(1-x.p)); }
             if (x.term == Djnz || x.term == CondRet) add(i,x.next,x.w*(1-x.p)*1.01);
         }
         stable_sort(edges.begin(),edges.end(),[](const Edge &a, const Edge &b) {
@@ -1867,7 +1963,7 @@ struct FlowPass {
         for (int i = first; i < first+count; ++i) {
             const Block &b = blocks[i];
             Piece x{i,{},b.term,b.end.cond,b.target,b.next,b.end.name == "jr" || (b.term == Stop && b.end.size == 2),
-                    weight(b.depth),taken(i)};
+                    weight(i),taken(i),known(i)};
             for (size_t k = 0; k < b.ops.size(); ++k) {
                 const Ops *l = inlined.count({i,int(k)}) ? leaf(b.ops[k]) : nullptr;
                 if (l) x.ops.insert(x.ops.end(),l->begin(),l->end());
@@ -1900,8 +1996,32 @@ struct FlowPass {
         Layout a = place(pieces,order,base,room,after,relocatable);
         if (!tune || order.size() == 1) return a;
         for (const auto &p : pieces) if (blocks[p.block].frozen) return a;
-        Layout b = place(pieces,chain(pieces,after),base,room,after,relocatable);
-        return b.fits && (!a.fits || (b.cost < a.cost && risk(was,b) <= 0)) ? b : a;
+        auto consider = [&](const vector<int> &next) {
+            Layout b = place(pieces,next,base,room,after,relocatable);
+            if (!b.fits || (a.fits && (b.cost >= a.cost || risk(was,b) > 0))) return false;
+            a = b;
+            return true;
+        };
+        // Separating a block from its only successor adds a jump. A branch
+        // can fall through to either side, so try its edges at less weight.
+        for (double either : {1.0,0.5}) {
+            auto next = chain(pieces,after,either);
+            if (consider(next)) order = next;
+        }
+        // A loop that tests at the top and jumps back from the bottom: move
+        // the test below the body, and leave everything else in place.
+        for (size_t k = 1; k < order.size() && order.size() <= 100; ++k) {
+            const Piece &x = pieces[order[k]];
+            if (x.term != Jump) continue;
+            size_t h = 1, m;
+            while (h < k && pieces[order[h]].block != x.target) ++h;    // the entry stays first
+            for (m = h; m < k && pieces[order[m]].term != Cond; ++m) {}
+            if (m >= k) continue;
+            auto next = order;
+            rotate(next.begin()+h,next.begin()+m+1,next.begin()+k+1);
+            if (consider(next)) order = next;
+        }
+        return a;
     }
 
     // The end of a block: count with DJNZ, and jump to a routine whose
@@ -1974,7 +2094,7 @@ struct FlowPass {
         l.fits = true;
         for (int i = first; i < first+count; ++i) {
             const Block &b = blocks[i];
-            double w = weight(b.depth), p = taken(i), no = 0, yes = 0;
+            double w = weight(i), p = taken(i), no = 0, yes = 0;
             bool rel = b.end.name == "jr";
             switch (b.term) {
             case Jump: no = yes = rel ? 12 : 10; break;
@@ -2035,7 +2155,8 @@ struct FlowPass {
             double p = taken(i), no = b.first-a.first, yes = b.second-a.second;
             double lo = p > 0.8 ? 0.7 : 0.05, hi = p < 0.2 ? 0.3 : 0.95;
             double worst = max(no+(yes-no)*lo,no+(yes-no)*hi);
-            d += weight(blocks[i].depth)*(worst < 0 && skipped[i] ? 0.25*worst : worst);
+            if (known(i)) worst = no+(yes-no)*p;
+            d += weight(i)*(worst < 0 && skipped[i] && !known(i) ? 0.25*worst : worst);
         }
         return d;
     }
@@ -2072,7 +2193,7 @@ struct FlowPass {
             Layout best = build(was,first,count,room,after,inlined,true);
             vector<pair<double,pair<int,int>>> sites;
             for (int k = first; k < j; ++k) for (size_t m = 0; m < blocks[k].ops.size(); ++m)
-                if (leaf(blocks[k].ops[m])) sites.push_back({-weight(blocks[k].depth),{k,int(m)}});
+                if (leaf(blocks[k].ops[m])) sites.push_back({-weight(k),{k,int(m)}});
             sort(sites.begin(),sites.end());
             if (sites.size() > 40) sites.resize(40);
             for (const auto &s : sites) {

@@ -1881,13 +1881,22 @@ Lines optimize(const Lines &lines) {
 #include "flow.hxx"
 
 int main(int argc,char **argv) {
+    // -O3 can be followed by -g:<file>, a profile from ntvcm.
+    string profile;
+    if (argc == 5 && string(argv[1]) == "-O3" && string(argv[2]).rfind("-g:",0) == 0 && argv[2][3]) {
+        profile = argv[2]+3;
+        argv[2] = argv[1];
+        ++argv;
+        --argc;
+    }
     bool flow = argc == 4 && string(argv[1]) == "-O3";
     bool aggressive = flow || (argc == 4 && string(argv[1]) == "-O2");
     bool opt = aggressive || (argc == 4 && string(argv[1]) == "-O");
     bool help = argc >= 2 && (string(argv[1]) == "-h" || string(argv[1]) == "--help");
     if (help || (!opt && (argc != 3 || string(argv[1]).rfind("-O",0) == 0))) {
         cerr << "usage: comopt input.com output.mac\n"
-                "       comopt -O|-O2|-O3 input.mac optimized.mac\n";
+                "       comopt -O|-O2|-O3 input.mac optimized.mac\n"
+                "       comopt -O3 -g:profile.csv input.mac optimized.mac\n";
         return help ? 0 : 1;
     }
     try {
@@ -1914,7 +1923,15 @@ int main(int argc,char **argv) {
             }
             lines = optimize(lines);
             if (aggressive) BlockPass().run(lines);
-            if (flow) FlowPass(lines).run();
+            if (flow) {
+                FlowPass pass(lines);
+                if (!profile.empty()) {
+                    ifstream f(profile,ios::binary);
+                    if (!f) throw runtime_error("cannot open "+profile);
+                    pass.load(f);
+                }
+                pass.run();
+            }
         } else {
             string image((istreambuf_iterator<char>(in)),{});
             lines = disassemble(image);

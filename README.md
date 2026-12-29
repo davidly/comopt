@@ -51,6 +51,7 @@ For listings alone, run the two stages directly.
 ./comopt -O BASE.MAC FAST.MAC
 ./comopt -O2 BASE.MAC SPEED.MAC
 ./comopt -O3 BASE.MAC FASTEST.MAC
+./comopt -O3 -g:profile.csv BASE.MAC FASTEST.MAC
 ```
 
 The optimizer reads comopt's own annotated source format. Keep the comments
@@ -144,7 +145,8 @@ depends on exact timing, or reads the stack below SP. PROPAS.COM of Pro
 Pascal 2.1 checks itself and stops with "Bad copy of program" after any
 change. The result needs a Z80: do not run it with `ntvcm -8`. Use -O2 if
 in doubt.
-Branch frequencies are estimates, so a few loops can get slightly slower.
+Without a profile, branch frequencies are estimates, so a few loops can get
+slightly slower.
 
 On 356 benchmark programs from cpm_compilers (Turbo Pascal excluded), all
 printed the same results as the originals:
@@ -152,11 +154,38 @@ printed the same results as the originals:
 | Cycles saved over the original | Mean | Median |
 |---|---:|---:|
 | -O2 | 7.56% | 2.04% |
-| -O3 | 9.60% | 4.22% |
+| -O3 | 9.62% | 4.22% |
+| -O3 with a profile | 10.00% | 4.53% |
 
-Compared with -O2, 228 programs were faster, by up to 21.8%, and 4 were
-slower, by at most 1.62%. Programs that spend their time in an interpreter,
+Compared with -O2, 230 programs were faster, by up to 21.8%, and 4 were
+slower, by at most 1.62%. With a profile 246 were faster and one was slower. Programs that spend their time in an interpreter,
 or in code the pass cannot reach with certainty, gain little.
+
+### Using a real profile
+
+`ntvcm -g:<file>` counts how often each instruction runs and each conditional
+branch is taken. Given that file, -O3 uses the counts in place of its
+estimates to order blocks and to choose what to copy into callers. Profile the
+-O2 build, because -O3 starts from the same code at the same addresses:
+
+```sh
+./optimize.sh -O2 PROGRAM.COM out-speed
+ntvcm -g:profile.csv out-speed/FAST.COM
+./optimize.sh -O3 -g:profile.csv PROGRAM.COM out-fastest
+```
+
+Use input that is typical for the program. In FAST.MAC, rebuilt lines show
+their counts, as in `;ran 256 took 31`. A profile only affects which rewrites
+are chosen, so a wrong one can cost speed but not correctness. comopt warns
+if more than 2% of it does not match the code, as when it was taken from the
+original program, or when the program overwrites itself or loads an overlay.
+It needs an ntvcm that writes the `runs` and `taken` columns.
+
+Compared with -O3 alone, a profile made 224 of the 356 programs faster, by up
+to 7.7%, and 9 slower, by at most 0.13%. The programs were measured on the
+same input they were profiled with.
+
+### Checking the tools
 
 `toolaudit.py -O3` optimized the compilers and linkers themselves: 490 of 495
 cases pass, 44 of them with a runtime copied from an optimized tool. The other
