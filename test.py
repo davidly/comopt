@@ -161,6 +161,24 @@ def main():
     build_comopt()
     with TemporaryDirectory() as d, leaving_scratch():
         os.chdir(d)
+        # A saved startup address is code only when the stack setup
+        # restores the matching slot. DEC B must still set flags on exit.
+        stub = '220020 2a0600 2b f9 2b 2b 220220 2a0020 e5 c9'
+        header = '210601 c30d01'
+        fill = '71 23 05 c20601 c9'
+        fixture('STUB', f'{header} {fill} {stub}',
+                f'{header} 71 23 10fc 04 05 c9 {stub}', '-O2')
+        wrong = f'{header} {fill} ' + stub.replace('2a0020', '2a0420')
+        fixture('SLOT', wrong, wrong, '-O2')
+        entered = 'ca0501 71 23 05 c20301 c9'
+        fixture('FILLIN', entered, entered, '-O2')
+        # The range helper must compute exactly HL-DE, including borrow.
+        helper = '7d 93 5f 7c 9a 57 c9'
+        clear = 'd5 cd1201 e1 7a b3 c8 3600 23 1b 7a b3 c20801 c9'
+        fixture('CLEAR', clear+helper,
+                'af ed52 eb 14 1c 1802 77 23 1d 20fb 15 20f8 b7 c9 '+helper, '-O2')
+        wrong = clear + helper.replace('9a', '92')
+        fixture('BADSUB', wrong, wrong, '-O2')
         # Reduced examples from the compiler audit. The original dead
         # register writes are actually inline operands or patch locations.
         for name, image in [

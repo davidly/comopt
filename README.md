@@ -315,10 +315,35 @@ ASM, LST, O, SYM and COM for Manx, CRL, SYM and COM for BDS, and the
 final COM for HI-TECH. The HI-TECH driver can return success after a
 compiler error, so the test removes stale outputs before each build.
 
-On SIEVE, E, TTT, MMI, MM and TM, Manx 1.06D saved 1.555% of total
-emulated Z80 cycles with CC and 1.493% with CZ. AS alone saved 2.33%
-and 2.36% of its own cycles respectively. HI-TECH 3.09 saved 0.020%.
-BDS 1.60 saved 324 cycles across five builds (MM omitted).
+The Microsoft 3.44 tests assemble and link 15 MAC files from the
+`cpm_compilers/m80` directory, plus the generated BASE listings for M80
+and L80. Both toolchains must produce identical REL, PRN and COM files.
+The two self-builds must also reproduce the original tool binaries.
+Use a complete checkout for this suite. An M80_DIR containing just the
+two executables is sufficient for optimization but lacks the test sources.
+
+M80 passes its main entry in HL to a startup stub. The decoder follows
+that entry when the stub saves HL and the stack setup reloads and pushes
+the same word. Two generic `-O2` rules speed up buffer initialization.
+A counted byte fill uses DJNZ and recreates the final DEC B flags.
+A range clear counts down the low byte first, then clears 256 bytes at
+a time. It requires a matching subtraction helper and preserves the
+empty-range case. Both rewrites keep the original code size.
+
+| Tool | Original cycles | Optimized cycles | Saved |
+| --- | ---: | ---: | ---: |
+| M80 | 2,153,200,365 | 2,147,661,034 | 0.257% |
+| L80 | 149,610,509 | 141,133,919 | 5.666% |
+| Combined | 2,302,810,874 | 2,288,794,953 | 0.609% |
+
+The totals include assembly listings and both self-builds. L80 saves
+roughly half a million cycles per link, so smaller inputs see a larger
+percentage improvement.
+
+On SIEVE, E, TTT, MMI, MM and TM, Manx 1.06D saved 1.565% of total
+emulated Z80 cycles with CC and 1.575% with CZ. AS alone saved 2.376%
+and 2.409% of its own cycles respectively. HI-TECH 3.09 saved 1.005%.
+BDS 1.60 saved 6,164 cycles across five builds (MM omitted).
 
 Keep the original tools. This sample cannot establish equivalence on
 arbitrary inputs. Inline parameters can look like code. For example,

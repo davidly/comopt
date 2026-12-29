@@ -1736,10 +1736,44 @@ struct GenericPass {
         return 4;
     }
 
+    // DJNZ leaves flags alone. Recreate the final DEC B (1 -> 0)
+    // in the two spare bytes, preserving the incoming carry.
+    size_t byteFill(size_t i) {
+        string loop = label(code[i].pc);
+        if (!match(i,{"ld (hl),c","inc hl","dec b","jp nz,"+loop}) ||
+            !window(i,4,6)) return 0;
+        replace(i,4,"counted byte fill",{"ld (hl),c","inc hl","djnz "+loop,"inc b","dec b"});
+        return 4;
+    }
+
+    // Clear [DE,HL) modulo 65536. The original helper returns HL-DE
+    // in DE. Check its full body, not just the CALL and the store.
+    size_t rangeClear(size_t i) {
+        string call = op(i+1);
+        if (call.rfind("call L",0)!=0) return 0;
+        auto t = targets.find(call.substr(5));
+        if (t==targets.end() || !match(t->second,{"ld a,l","sub e","ld e,a",
+                "ld a,h","sbc a,d","ld d,a","ret"})) return 0;
+        string loop = label(code[i].pc+8);
+        if (!match(i,{"push de",call,"pop hl","ld a,d","or e","ret z",
+                      "ld (hl),000h","inc hl","dec de","ld a,d","or e",
+                      "jp nz,"+loop,"ret"}) || !window(i,13,18,true)) return 0;
+        // Enter at DEC E to handle an empty first chunk. Subsequent
+        // chunks start with E=0 and run 256 times. OR A restores flags.
+        string test = label(code[i].pc+10);
+        replace(i,13,"range clear",{"xor a","sbc hl,de","ex de,hl","inc d","inc e",
+            "jr "+test,loop+":","ld (hl),a","inc hl",test+":","dec e","jr nz,"+loop,
+            "dec d","jr nz,"+loop,"or a","ret"});
+        return 13;
+    }
+
     void run() {
         for (size_t i = 0; i < code.size();) {
             auto s = op(i);
             size_t n = 0;
+            if (s=="ld (hl),c") n=byteFill(i);
+            if (s=="push de") n=rangeClear(i);
+            if (n) { i+=n; continue; }
             if (s=="ld a,010h" && op(i+1)=="push af") {
                 n=shiftTrials(i);
                 if (!n) n=restoringDivide(i);

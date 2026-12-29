@@ -319,6 +319,16 @@ Lines disassemble(const string &image) {
         if (b[addr]==0x3e && b[addr-1]==0x21)
             labels.insert(addr);
     }
+    // A startup stub can save the main entry passed in HL, set up
+    // the CP/M stack, then push that address as its return PC (M80).
+    // Require the same slot at both ends and a reachable restore.
+    int entrySlot = -1;
+    if (!turbo && limit >= origin+6 && b[origin]==0x21 && b[origin+3]==0xc3 &&
+        executable(start)) {
+        int stub = word(b,origin+4);
+        if (executable(stub) && stub+3<=limit && b[stub]==0x22)
+            entrySlot = word(b,stub+1);
+    }
     vector<int> todo{origin};
     // The 8080 divider has two overlapping instructions. LD A,E1h
     // skips POP HL on a successful trial. Some runtimes call this
@@ -496,6 +506,15 @@ Lines disassemble(const string &image) {
                 if (b[pc]==0x22 && executable(addr+1)) protectedByte[addr+1]=true;
             }
             code.emplace(pc,ins);
+            if (entrySlot>=0 && pc+4<=limit && b[pc]==0x2a &&
+                word(b,pc+1)==entrySlot && b[pc+3]==0xe5 &&
+                pc>=origin+10 && code.count(pc-10) && b[pc-10]==0x2a &&
+                word(b,pc-9)==6 && b[pc-7]==0x2b &&
+                b[pc-6]==0xf9 && b[pc-5]==0x2b && b[pc-4]==0x2b && b[pc-3]==0x22) {
+                labels.insert(start);
+                todo.push_back(start);
+                entrySlot = -1;
+            }
             if (!turbo && b[pc]==0xcd && executable(ins.target))
                 if (int n=inlineBytes(b,ins.target,limit)) next+=n;
             if (!turbo && b[pc]==0xcd && consumesPC(b,ins.target,limit)) break;

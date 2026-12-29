@@ -6,10 +6,12 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
+from optimize import m80_dir
 from test import ROOT, COMPILERS, NTVCM, build_comopt, optimize, run
 
 # Commands from each compiler's m.sh, retaining intermediate files.
 CHAINS = [
+    ('m80', 'M80 L80', ['M80 =@.MAC /X /O /L /Z', 'L80 @,@/N/E'], 'REL PRN COM'),
     ('manx aztec c v106d', 'CC AS LN',
      ['CC -DAZTECCPM -T -F -DCPMTIME @.C', 'AS -L @.ASM', 'LN -T @.O M.LIB C.LIB'],
      'ASM LST O SYM COM'),
@@ -22,8 +24,8 @@ CHAINS = [
 ]
 
 
-def build(work, name, commands, extensions):
-    src = work/(name+'.C')
+def build(work, name, commands, extensions, suffix):
+    src = work/(name+suffix)
     if not src.exists():
         shutil.copyfile(work/src.name.lower(), src)
     outputs = [work/(name+'.'+ext) for ext in extensions.split()]
@@ -47,19 +49,33 @@ def check(folder, tools, commands, extensions):
     print(folder, tools, flush=True)
     with TemporaryDirectory() as temp:
         base, fast = Path(temp)/'base', Path(temp)/'fast'
+        assembler = folder == 'm80'
+        names = 'SIEVE E TTT MMI MM TM'.split()
+        if assembler:
+            names = 'SIEVE E TTT MMI ZEXSUP ZEXUSUP BDOS CLOSEF HELLO INITF OPENF PUTC PUTS SYMBOLS WRITEF'.split()
+        suffix = '.MAC' if assembler else '.C'
         for work in base, fast:
-            shutil.copytree(COMPILERS/folder, work)
+            shutil.copytree(m80_dir() if assembler else COMPILERS/folder, work)
         for tool in tools.split():
             out = Path(temp)/tool
             binary = fast/(tool+'.COM')
             optimize('-O2', binary, out)
+            if assembler:
+                # Both toolchains must rebuild each original COM from the
+                # same generated listing, even when optimizing the tools.
+                names.append(tool+'SRC')
+                for work in base, fast:
+                    shutil.copyfile(out/'BASE.MAC', work/(tool+'SRC.MAC'))
             shutil.copyfile(out/'FAST.COM', binary)
         totals = [[0]*len(commands) for _ in range(2)]
-        for name in 'SIEVE E TTT MMI MM TM'.split():
+        for name in names:
             if folder.startswith('BDS') and name == 'MM':
                 continue
-            a, msg, files = build(base, name, commands, extensions)
-            b, other, new = build(fast, name, commands, extensions)
+            a, msg, files = build(base, name, commands, extensions, suffix)
+            b, other, new = build(fast, name, commands, extensions, suffix)
+            if assembler and name in ('M80SRC', 'L80SRC'):
+                if files[name+'.COM'] != (base/(name[:3]+'.COM')).read_bytes():
+                    raise RuntimeError('Self-build differs: '+name)
             if msg != other:
                 raise RuntimeError((name, msg, other))
             for filename in files:
@@ -69,6 +85,8 @@ def check(folder, tools, commands, extensions):
                 for i, count in enumerate(sample):
                     total[i] += count
             print(f'  {name:6} identical  {1-sum(b)/sum(a):8.3%} saved', flush=True)
+        if assembler and any(b >= a for a, b in zip(*totals)):
+            raise RuntimeError('Expected cycle savings for both M80 and L80')
         for cmd, x, y in zip(commands+['Total'], totals[0]+[sum(totals[0])],
                              totals[1]+[sum(totals[1])]):
             print(f'  {cmd.split()[0]:10} {x:14,} -> {y:14,} cycles  {1-y/x:8.3%} saved')
