@@ -11,7 +11,7 @@ sys.path.insert(0, str(REPO))
 import perfrun as perf
 
 
-def instrument(work):
+def instrument(work,z80=False):
     # -p adds timing to stdout, which some compilers redirect into assembly.
     # Put measurements in a separate file and record chained COM reads too.
     src = ROOT.parent/'ntvcm'
@@ -39,6 +39,10 @@ static void audit_event(const char *kind, const char *name, unsigned long long c
            '        audit_event("start",acCOM);\n')
     insert('        g_consoleConfig.RestoreConsole( clearDisplayOnExit );\n\n        CloseFindFirst();',
            '        audit_event(reg.fZ80Mode ? "z80" : "8080",acCOM,total_cycles);\n')
+    if z80:                       # ignore -8, since -O3 output needs a Z80
+        if text.count('reg.fZ80Mode = false;') != 1:
+            raise RuntimeError('ntvcm source changed: -8')
+        text = text.replace('reg.fZ80Mode = false;','{}')
     source = work/'audit.cxx'
     source.write_text(text)
     subprocess.run(['g++','-Ofast','-DNDEBUG','-I',src,source,src/'x80.cxx','-o',work/'ntvcm'],check=True)
@@ -122,7 +126,7 @@ def inventory(work,rows):
     return result
 
 
-def optimize(work,entries,jobs):
+def optimize(work,entries,jobs,level='-O2'):
     images={digest(path):path for tools in entries.values() for path in tools.values()}
     print(len(images),'distinct binaries,',sum(map(len,entries.values())),'tool entries',flush=True)
     (work/'opt').mkdir(exist_ok=True)
@@ -130,7 +134,7 @@ def optimize(work,entries,jobs):
         sha,path=item
         dest=work/'opt'/sha
         if (dest/'run.log').exists(): return
-        p=subprocess.run([sys.executable,ROOT/'optimize.py','-O2',path,dest],capture_output=True,timeout=120)
+        p=subprocess.run([sys.executable,ROOT/'optimize.py',level,path,dest],capture_output=True,timeout=120)
         (dest/'run.log').write_bytes(p.stdout+p.stderr)
         if p.returncode:
             print('reject',path.parent.name,path.name,(p.stdout+p.stderr)[-110:],flush=True)
@@ -244,17 +248,18 @@ def main():
         sys.exit('toolaudit.py builds an instrumented ntvcm with g++: run it on Linux or WSL')
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('-j',type=int,default=6)
+    parser.add_argument('-O3',dest='level',action='store_const',const='-O3',default='-O2')
     parser.add_argument('--out',type=Path,default=ROOT/'out'/'tool-audit')
     parser.add_argument('--keep',action='store_true',help='Keep temporary logs and binaries')
     args=parser.parse_args()
     work=Path(tempfile.mkdtemp(prefix='comopt-audit-'))
     try:
         subprocess.run([ROOT/'m.sh'],check=True)
-        instrument(work)
+        instrument(work,args.level=='-O3')
         rows=perf.parse_table()
         run_rows(work,'base',rows,args.j)
         entries=inventory(work,rows)
-        optimize(work,entries,args.j)
+        optimize(work,entries,args.j,args.level)
         run_rows(work,'fast',rows,args.j,replacements(work,entries))
         return report(work,rows,entries,args.out)
     finally:

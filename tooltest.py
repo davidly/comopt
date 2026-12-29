@@ -7,7 +7,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from optimize import m80_dir
-from test import ROOT, COMPILERS, NTVCM, build_comopt, optimize, run
+from test import LEVEL, ROOT, COMPILERS, NTVCM, build_comopt, optimize, run
 
 # Commands from each compiler's m.sh, retaining intermediate files.
 CHAINS = [
@@ -59,7 +59,7 @@ def check(folder, tools, commands, extensions):
         for tool in tools.split():
             out = Path(temp)/tool
             binary = fast/(tool+'.COM')
-            optimize('-O2', binary, out)
+            optimize(LEVEL, binary, out)
             if assembler:
                 # Both toolchains must rebuild each original COM from the
                 # same generated listing, even when optimizing the tools.

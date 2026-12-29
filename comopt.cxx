@@ -1878,14 +1878,16 @@ Lines optimize(const Lines &lines) {
 
 #include "generic.hxx"
 #include "block.hxx"
+#include "flow.hxx"
 
 int main(int argc,char **argv) {
-    bool aggressive = argc == 4 && string(argv[1]) == "-O2";
+    bool flow = argc == 4 && string(argv[1]) == "-O3";
+    bool aggressive = flow || (argc == 4 && string(argv[1]) == "-O2");
     bool opt = aggressive || (argc == 4 && string(argv[1]) == "-O");
     bool help = argc >= 2 && (string(argv[1]) == "-h" || string(argv[1]) == "--help");
-    if (help || (!opt && (argc != 3 || string(argv[1]) == "-O" || string(argv[1]) == "-O2"))) {
+    if (help || (!opt && (argc != 3 || string(argv[1]).rfind("-O",0) == 0))) {
         cerr << "usage: comopt input.com output.mac\n"
-                "       comopt -O|-O2 input.mac optimized.mac\n";
+                "       comopt -O|-O2|-O3 input.mac optimized.mac\n";
         return help ? 0 : 1;
     }
     try {
@@ -1903,7 +1905,7 @@ int main(int argc,char **argv) {
                 const Pascal *tp = nullptr;
                 for (const Pascal &v : versions)
                     if (lines.size() > 4 && lines[4] == v.runtimeHeader()) tp = &v;
-                if (tp) RuntimePass(lines,*tp).run();
+                if (tp) { RuntimePass(lines,*tp).run(); flow = false; }
                 else {
                     if (lines.size() < 5 || lines[4] != "L0100:")
                         throw runtime_error("expected a fresh comopt listing");
@@ -1912,6 +1914,7 @@ int main(int argc,char **argv) {
             }
             lines = optimize(lines);
             if (aggressive) BlockPass().run(lines);
+            if (flow) FlowPass(lines).run();
         } else {
             string image((istreambuf_iterator<char>(in)),{});
             lines = disassemble(image);

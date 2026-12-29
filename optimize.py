@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reassemble a listing before trusting the optimized version.
 
-usage: optimize.py [-O2] input.com new-output-directory
+usage: optimize.py [-O2|-O3] input.com new-output-directory
 
 comopt writes BASE.MAC from the COM image. M80 and L80 rebuild it, and the
 result must match the input byte for byte. comopt then writes FAST.MAC, which
@@ -74,7 +74,7 @@ def assemble(work, name, input_size, mode):
         raise Failure(log)
     end = int(end, 16)
     n = input_size
-    if name == 'FAST' and mode == '-O2' and re.search(r'(?m)^XEND:', (work/'FAST.MAC').read_text('latin-1')):
+    if name == 'FAST' and mode in ('-O2', '-O3') and re.search(r'(?m)^XEND:', (work/'FAST.MAC').read_text('latin-1')):
         if end <= n + 256:
             raise Failure('')
         n = end - 256
@@ -118,11 +118,11 @@ def optimize(source, output, mode='-O'):
 
 def main(argv):
     mode = '-O'
-    if argv[:1] == ['-O2']:
-        mode = '-O2'
+    if argv[:1] in (['-O2'], ['-O3']):
+        mode = argv[0]
         argv = argv[1:]
     if len(argv) != 2:
-        sys.stderr.write('usage: %s [-O2] input.com new-output-directory\n' % Path(sys.argv[0]).name)
+        sys.stderr.write('usage: %s [-O2|-O3] input.com new-output-directory\n' % Path(sys.argv[0]).name)
         return 1
     try:
         optimize(argv[0], argv[1], mode)

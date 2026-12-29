@@ -26,6 +26,10 @@ def run(*args):
     return p.stdout
 
 
+# The program suites also accept -O3 as their only argument.
+LEVEL = '-O3' if '-O3' in sys.argv[1:] else '-O2'
+
+
 def optimize(*args):
     """Run optimize.py, the script behind optimize.sh and optimize.bat."""
     return run(sys.executable, ROOT/'optimize.py', *args)
@@ -576,6 +580,21 @@ end.
                             ('FLAGS', '0610 b7 7e 8f 77 23 05 c20301 c9'),
                             ('BRANCH', 'ca0601 0610 b7 7e 8f 77 23 05 c20601 af c9')]:
             fixture(name, image, image, '-O2')
+        # -O3 may move code between fixed addresses. The bytes DJNZ saves
+        # pay for the routine called in the loop, which keeps its address.
+        fixture('MOVE', '210030 0608 cd1201 23 05 c20501 7a b7 c9 0000 7e 87 77 c9',
+                '210030 0608 7e 87 77 23 10fa 7a b7 c9 0000 0000 7e 87 77 c9', '-O3')
+        # SP differs by two inside a routine that reads it, so its call stays.
+        fixture('SPLEAF', '0608 cd0e01 05 c20201 7a b7 c9 0000 210200 39 77 c9',
+                '0608 cd0e01 10fb 7a b7 c9 0000 0000 210200 39 77 c9', '-O3')
+        # Keep a loop whose exit exposes the flags of DEC B, a loop reached
+        # only through a pointer, which might be data, and the bytes after a
+        # CALL to a helper that reads them or to BDOS function 0.
+        for name, image in [('LIVEDEC', '0608 23 05 c20201 c9'),
+                            ('EXIT', '0e00 cd0500 0608 23 05 c20701 7a b7 c9'),
+                            ('POINTER', '110701 cd1001 c9 7e 23 05 c20701 7a b7 c9 ebe9'),
+                            ('INBYTES', '0608 cd1201 41 42 05 c20201 7a b7 c9 0000 e3 7e 23 e3 c9')]:
+            fixture(name, image, image, '-O3')
         reject_unsafe_inputs()
         print('Round-trip, runtime, output and peephole checks passed.')
 

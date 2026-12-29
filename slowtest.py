@@ -8,7 +8,7 @@ import struct
 from tempfile import TemporaryDirectory
 
 import sys
-from test import ROOT, COMPILERS, NTVCM, build_comopt, build_script, execute, optimize, run
+from test import LEVEL, ROOT, COMPILERS, NTVCM, build_comopt, build_script, execute, optimize, run
 
 
 def check(folder, name):
@@ -30,7 +30,7 @@ def check(folder, name):
     else:
         build_script(name)
     out = Path('opt-'+name)
-    optimize('-O2', binary, out)
+    optimize(LEVEL, binary, out)
     fast = out/'FAST.COM'
     assert binary.stat().st_size == fast.stat().st_size
     args = ['-n'] if 'S-BASIC' in folder else []
@@ -141,6 +141,8 @@ def check_products():
 
 def check_arithmetic(binary, out, rule, offset, stack=False, nonzero=False, setup=""):
     """Call the actual linked helpers directly and compare their register results."""
+    if LEVEL != '-O2':
+        return                    # moved code has no fixed entry
     listing = (out/'FAST.MAC').read_text()
     match = re.search(r'^; ([0-9A-F]{4}) '+rule+'$', listing, re.M)
     assert match, (binary, rule)
@@ -280,8 +282,10 @@ def check_loop_helpers():
 
 def main():
     build_comopt()
-    check_dividers()
-    check_loop_helpers()
+    # The helper checks call one routine by address, and -O3 moves code.
+    if LEVEL == '-O2':
+        check_dividers()
+        check_loop_helpers()
     for folder in ['g Ohnysty S-BASIC v5.4b', 'supersoft ada v120a', 'small-c v12',
                    'small-c v27', 'qc compiler v1', 'Nevada fortran v3', 'Oxford Pascal v21',
                    'Clive Partridge BCPL', 'SuperSoft fortran v32', 'MESCC v1.24',

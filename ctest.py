@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
-from test import COMPILERS, ROOT, build_comopt, build_script, execute, optimize, run
+from test import COMPILERS, LEVEL, ROOT, build_comopt, build_script, execute, optimize, run
 
 # Original vintage build scripts use uppercase short names. Work in disposable
 # copies so the compilers and their output cannot collide across versions.
@@ -78,7 +78,7 @@ def check(name):
     if not binary.is_file():
         raise RuntimeError(build)
     out = Path('opt-' + name)
-    optimize('-O2', binary, out)
+    optimize(LEVEL, binary, out)
     assert binary.read_bytes() == (out/'BASE.COM').read_bytes()
     assert binary.stat().st_size == (out/'FAST.COM').stat().st_size
     before, c1 = execute(binary, name)
@@ -110,7 +110,8 @@ def main():
                     if not src.exists():
                         shutil.copyfile(src.name.lower(), src)
                     check(name)
-                if folder.startswith('manx'):
+                # This calls one routine by address, and -O3 moves code.
+                if folder.startswith('manx') and LEVEL == '-O2':
                     check_manx(Path('opt-MM'))
                 if folder == FOLDERS[0]:
                     Path('ARITH.C').write_bytes(ARITH.replace('\n', '\r\n').encode())

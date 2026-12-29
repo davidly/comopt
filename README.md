@@ -25,7 +25,9 @@ partial records. The script leaves the original untouched and does not run
 the input or output. The two MAC files contain the original and optimized
 source. FAST.COM is the linked result. The default preserves file size and
 recognized Pascal runtime bytes. The -O2 mode keeps generic images the
-same size and can expand recognized Pascal images.
+same size and can expand recognized Pascal images. The -O3 mode adds a
+pass that moves code inside generic images. See
+[Whole-routine optimization](#whole-routine-optimization--o3).
 
 On Windows, build with Visual C++ from an x64 developer command prompt
 and use the batch file. It finds ntvcm.exe on PATH or in `c:\ntbin`; set
@@ -48,6 +50,7 @@ For listings alone, run the two stages directly.
 ./comopt PROGRAM.COM BASE.MAC
 ./comopt -O BASE.MAC FAST.MAC
 ./comopt -O2 BASE.MAC SPEED.MAC
+./comopt -O3 BASE.MAC FASTEST.MAC
 ```
 
 The optimizer reads comopt's own annotated source format. Keep the comments
@@ -104,6 +107,64 @@ before RET becomes a load of zero, RET and one unreachable NOP. Memory
 accesses and stack operations keep their original addresses. The pass
 requires a net cycle saving after accounting for reachable padding.
 Search FAST.MAC for `; block` to find the rewritten ranges.
+
+## Whole-routine optimization (-O3)
+
+-O3 runs every -O2 pass, then `flow.hxx` works on whole routines. The file
+size stays the same. Recognized Turbo Pascal images get the -O2 result.
+
+The other passes rewrite a sequence inside its own bytes. This one cuts the
+program into ranges that start at fixed addresses: CALL targets, constants
+and data words that could be pointers, branch targets from other ranges and
+code after data. Entry points keep their addresses, but code between them can
+move. Bytes saved in one place pay for changes elsewhere in the range, and
+padding goes behind an unconditional jump where it never runs. The pass can
+
+* track registers, constants and stored bytes through a block, and replace
+  up to 14 instructions with a cheaper sequence for the same values
+* drop loads, stores to registers and flag updates that nothing reads,
+  including across calls to routines whose effects are known
+* copy small leaf routines into their callers
+* order blocks so the common path falls through, use JR, DJNZ and direct
+  returns, and turn a CALL before RET into a jump.
+
+Search FAST.MAC for `; ... flow` to find the rebuilt ranges.
+
+Moving code is only safe if all of it is known, so the pass changes only
+instructions it can reach from 0100h by branches and calls that return to a
+known place. Everything else stays untouched, and its bytes are searched for
+possible addresses. A program that hides code behind its calls is left alone.
+Each rewritten block also runs on 48 random machine states next to the
+original, using the model in `z80op.hxx`. Any difference in live registers,
+flags or memory rejects it.
+
+These checks do not cover everything. -O3 can break a program that jumps
+to a computed address inside a routine, patches or checksums its own code,
+depends on exact timing, or reads the stack below SP. PROPAS.COM of Pro
+Pascal 2.1 checks itself and stops with "Bad copy of program" after any
+change. The result needs a Z80: do not run it with `ntvcm -8`. Use -O2 if
+in doubt.
+Branch frequencies are estimates, so a few loops can get slightly slower.
+
+On 356 benchmark programs from cpm_compilers (Turbo Pascal excluded), all
+printed the same results as the originals:
+
+| Cycles saved over the original | Mean | Median |
+|---|---:|---:|
+| -O2 | 7.56% | 2.04% |
+| -O3 | 9.60% | 4.22% |
+
+Compared with -O2, 228 programs were faster, by up to 21.8%, and 4 were
+slower, by at most 1.62%. Programs that spend their time in an interpreter,
+or in code the pass cannot reach with certainty, gain little.
+
+`toolaudit.py -O3` optimized the compilers and linkers themselves: 490 of 495
+cases pass, 44 of them with a runtime copied from an optimized tool. The other
+five are PROPAS.COM.
+
+Run `ctest.py`, `slowtest.py`, `tooltest.py` and `toolaudit.py` with `-O3` to
+repeat those suites at this level. Checks that call one routine by its address
+run at -O2 only.
 
 ## Benchmarking all compilers
 
