@@ -67,7 +67,9 @@ def check(folder, name):
         assert binary.read_bytes()[table:table+512] == fast.read_bytes()[table:table+512]
     if name == 'TTT' and folder == 'Whitesmith Pascal':
         listing = (out/'FAST.MAC').read_text()
-        assert 'inline subscript frame' in listing and 'inline subscript return' in listing
+        assert 'inline subscript frame' in listing
+        # -O3 may rewrite the return again, which replaces this comment.
+        assert LEVEL != '-O2' or 'inline subscript return' in listing
         check_subscripts(out)
     before, a = execute(binary, name, *args)
     after, b = execute(fast, name, *args)

@@ -133,7 +133,7 @@ Search FAST.MAC for `; ... flow` to find the rebuilt ranges.
 
 Moving code is only safe if all of it is known, so the pass changes only
 instructions it can reach from 0100h by branches and calls that return to a
-known place. Everything else stays untouched, and its bytes are searched for
+known place. A CALL that may read the bytes after it stays next to them. Everything else stays untouched, and its bytes are searched for
 possible addresses. A program that hides code behind its calls is left alone.
 Each rewritten block also runs on 48 random machine states next to the
 original, using the model in `z80op.hxx`. Any difference in live registers,
@@ -154,12 +154,17 @@ printed the same results as the originals:
 | Cycles saved over the original | Mean | Median |
 |---|---:|---:|
 | -O2 | 7.56% | 2.04% |
-| -O3 | 9.62% | 4.22% |
-| -O3 with a profile | 10.00% | 4.53% |
+| -O3 | 9.74% | 4.11% |
+| -O3 with a profile | 10.06% | 4.65% |
 
-Compared with -O2, 230 programs were faster, by up to 21.8%, and 4 were
-slower, by at most 1.62%. With a profile 246 were faster and one was slower. Programs that spend their time in an interpreter,
-or in code the pass cannot reach with certainty, gain little.
+Compared with -O2, 233 programs were faster, by up to 21.8%, and one was
+slower, by 0.01%. With a profile 242 were faster and none slower. Programs
+that spend their time in an interpreter, or in code the pass cannot reach with
+certainty, gain little.
+
+So do programs from a compiler that already optimizes well. On 886 test
+programs built with dcc, -O3 saved 0.89% on average (median 0.31%). 705 were
+faster, by up to 17.3%, and 103 slower, by at most 0.19%.
 
 ### Using a real profile
 
@@ -181,8 +186,8 @@ if more than 2% of it does not match the code, as when it was taken from the
 original program, or when the program overwrites itself or loads an overlay.
 It needs an ntvcm that writes the `runs` and `taken` columns.
 
-Compared with -O3 alone, a profile made 224 of the 356 programs faster, by up
-to 7.7%, and 9 slower, by at most 0.13%. The programs were measured on the
+Compared with -O3 alone, a profile made 211 of the 356 programs faster, by up
+to 7.6%, and 11 slower, by at most 0.13%. The programs were measured on the
 same input they were profiled with.
 
 ### Checking the tools

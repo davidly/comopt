@@ -216,10 +216,19 @@ inline bool parse(const string &text, Op &o) {
     }
     if (text == "halt") { o.control = true; return done(1,4,ALL,0); }
     if (text == "reti" || text == "retn") { o.control = true; return done(2,14,ALL,0); }
-    static const set<string> misc = {"im","rrd","rld","cpi","cpir","cpd","cpdr","ini","inir","ind",
-        "indr","outi","otir","outd","otdr"};
-    if (misc.count(n)) { o.load = o.store = true; return opaque(2,21,ALL,0); }
-    if (n == "in" || n == "out") return opaque(2,12,ALL,0);
+    // Assume they read everything, and list all they may change.
+    static const map<string,int> misc = {{"im",0},{"rrd",RA|FLAGS},{"rld",RA|FLAGS},
+        {"cpi",BC|HL|FLAGS},{"cpir",BC|HL|FLAGS},{"cpd",BC|HL|FLAGS},{"cpdr",BC|HL|FLAGS},
+        {"ini",BC|HL|FLAGS},{"inir",BC|HL|FLAGS},{"ind",BC|HL|FLAGS},{"indr",BC|HL|FLAGS},
+        {"outi",BC|HL|FLAGS},{"otir",BC|HL|FLAGS},{"outd",BC|HL|FLAGS},{"otdr",BC|HL|FLAGS},
+        {"in",REGS|FLAGS},{"out",0}};
+    auto other = misc.find(n);
+    if (other != misc.end()) {
+        o.load = o.store = true;
+        opaque(2,21,ALL,0);
+        o.mw = other->second;
+        return true;
+    }
     return false;
 }
 

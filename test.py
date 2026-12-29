@@ -624,6 +624,22 @@ end.
                             ('POINTER', '110701 cd1001 c9 7e 23 05 c20701 7a b7 c9 ebe9'),
                             ('INBYTES', '0608 cd1201 41 42 05 c20201 7a b7 c9 0000 e3 7e 23 e3 c9')]:
             fixture(name, image, image, '-O3')
+        # CPIR counts down BC, so A, copied to C before it, no longer holds C.
+        scan = '210030 af 4f 47 edb1 79 2f 4f 78 2f 47 c9'
+        fixture('SCAN', scan, scan, '-O3')
+        # Skipping more padding than JR can reach.
+        fixture('LONGPAD', '210100'*48+'2b 7c b5 c29001 cd9001 c9',
+                '210100 c39001'+'00'*138+'2b 7c b5 c29001 c39001 00', '-O3')
+        # The helper at 0120h reads the byte after its CALL, which is listed
+        # as EX AF,AF'. Inlining the first CALL must not move the second one.
+        argument = ('310030 cd4001 210000 e5 cd2001 08 c30000'+'00'*15+
+                    'c1 0a 5f 1600 213001 19 7e 6f 2601 e9'+'00'*10+'46'+'00'*7+
+                    'c35001 000000 c5 c9'+'00'*8+'c9'+'00'*9+'0d01'+'00'*4)
+        fixture('ARGUMENT', argument, argument.replace('cd4001', 'cd5001').replace('c35001', 'c90000'), '-O3')
+        # The jump back into the middle of this loop isn't a loop of its own,
+        # so the branch that closes the real one still counts as taken.
+        middle = '210030 010300 112758 7c ba 3008 3600 09 d20901 1808 c21d01 7d bb da0d01 7a b7 c9'
+        fixture('MIDDLE', middle, middle.replace('1808 c21d01', '1807 2005')+'00', '-O3')
         check_profile()
         reject_unsafe_inputs()
         print('Round-trip, runtime, output and peephole checks passed.')

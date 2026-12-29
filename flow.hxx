@@ -143,7 +143,7 @@ struct FlowPass {
 
     // ---- Reading the listing ------------------------------------------
 
-    struct Item { Op op; int pc; size_t line; bool split = false, pin = false, freeze = false, open = false, solid = false; bool afterData = false; double runs = -1, taken = 0; };
+    struct Item { Op op; int pc; size_t line; bool split = false, pin = false, freeze = false, open = false, solid = false, tight = false; bool afterData = false; double runs = -1, taken = 0; };
     vector<Item> items;
     map<int,int> at;                  // address to item
     map<string,int> labelPC;
@@ -206,7 +206,7 @@ struct FlowPass {
                 if (g == &o.x) continue;
             }
             if (g->k == Arg::Imm || g->k == Arg::Abs) {
-                bool wide = g->k == Arg::Abs || o.x.k == Arg::Pair;
+                bool wide = o.name != "in" && o.name != "out" && (g->k == Arg::Abs || o.x.k == Arg::Pair);
                 string was = wide ? wordVal(g->v) : byteVal(g->v);
                 auto p = t.rfind(was);
                 if (p == string::npos) return false;
@@ -474,7 +474,7 @@ struct FlowPass {
     // Stop at that CALL and start over.
     void prove() {
         noReturn.clear();
-        while (!tryProve()) for (auto &x : items) x.solid = false;
+        while (!tryProve()) for (auto &x : items) x.solid = x.tight = false;
     }
     set<int> noReturn;                          // CALL items
     bool tryProve() {
@@ -509,8 +509,10 @@ struct FlowPass {
             if (o.name == "call") {
                 int f = find(o.y.v);
                 visit(f);
-                if (noReturn.count(i) || endsProgram(i,f)) continue;
-                if (f < 0) { if (outside(o.y.v)) visit(follow); continue; }
+                if (endsProgram(i,f)) continue;
+                items[i].tight = true;
+                if (noReturn.count(i)) continue;
+                if (f < 0) { if (outside(o.y.v)) { items[i].tight = false; visit(follow); } continue; }
                 const Leave &l = leave(f);
                 if (!l.ok && l.reads && covered[(x.pc+3)&65535]) {
                     auto it = at.upper_bound(x.pc);
@@ -518,7 +520,7 @@ struct FlowPass {
                 }
                 if (!l.ok) continue;
                 if (l.blind) hidden = true;
-                if (l.indirect || l.offsets.count(0) || !o.cond.empty()) visit(follow);
+                if (l.indirect || l.offsets.count(0) || !o.cond.empty()) { items[i].tight = false; visit(follow); }
                 for (int k : l.offsets) if (k) visit(find(x.pc+3+k));
                 continue;
             }
@@ -689,6 +691,9 @@ struct FlowPass {
                 mark(data[i].first+2+int8_t(data[i+1].second),true,true);
         }
         for (auto &x : items) if (!x.solid) x.freeze = true;
+        // The bytes after a CALL that isn't known to return there may be
+        // its arguments, even if they are listed as instructions.
+        for (int i = 0; i+1 < n; ++i) if (items[i].tight) items[i+1].split = items[i+1].pin = items[i+1].open = true;
         // A label without a direct branch was found indirectly, for instance
         // as the place where a helper returns after skipping some bytes.
         // Keep the distance to a CALL just before it.
@@ -730,7 +735,7 @@ struct FlowPass {
         map<int,int> blockAt;
         for (int i = 0; i < n; ++i) {
             Item &x = items[i];
-            bool joined = i && items[i-1].pc+items[i-1].op.size == x.pc && !(x.pin && x.open && gap(items[i-1].line,x.line));
+            bool joined = i && !items[i-1].tight && items[i-1].pc+items[i-1].op.size == x.pc && !(x.pin && x.open && gap(items[i-1].line,x.line));
             if (!i || x.split || !joined) {
                 if (!blocks.empty()) {
                     Block &p = blocks.back();
@@ -817,15 +822,73 @@ struct FlowPass {
         return false;
     }
 
+    // Nesting depth, from the branches and not from the order of the code. A
+    // loop is a set of blocks that can all reach each other. Without the
+    // branches back to where it is entered, what is left are inner loops.
+    // A jump back into the middle of a loop doesn't make another one.
     void loops() {
-        map<int,int> tail;            // loop head to the last block that returns to it
-        for (int i = 0; i < int(blocks.size()); ++i) {
-            int t = blocks[i].target;
-            if (t >= 0 && t <= i && (blocks[i].term == Jump || blocks[i].term == Cond || blocks[i].term == Djnz))
-                tail[t] = i;
+        int n = int(blocks.size());
+        vector<vector<int>> succ(n), pred(n);
+        vector<char> entry(n), head(n);
+        for (int i = 0; i < n; ++i) {
+            const Block &b = blocks[i];
+            if (b.open) entry[i] = 1;
+            for (const auto &o : b.ops) if (o.name == "call" && o.callee >= 0) entry[o.callee] = 1;
+            for (int j : {b.next,b.target}) if (j >= 0) { succ[i].push_back(j); pred[j].push_back(i); }
         }
-        for (auto &l : tail)
-            if (l.second-l.first < 200) for (int i = l.first; i <= l.second; ++i) ++blocks[i].depth;
+        vector<int> part(n), group(n,-1);       // set being divided, and the loop found in it
+        vector<vector<int>> work(1);
+        for (int i = 0; i < n; ++i) work[0].push_back(i);
+        int parts = 0, groups = 0;
+        while (!work.empty()) {
+            vector<int> nodes = move(work.back());
+            work.pop_back();
+            ++parts;
+            for (int i : nodes) { part[i] = parts; group[i] = -1; }
+            // Order the blocks by when a depth-first walk leaves them, then
+            // walk backwards from the last one left.
+            vector<int> order;
+            vector<char> seen(n);
+            for (int root : nodes) {
+                if (seen[root]) continue;
+                vector<pair<int,size_t>> stack{{root,0}};
+                seen[root] = 1;
+                while (!stack.empty()) {
+                    int i = stack.back().first;
+                    if (stack.back().second == succ[i].size()) { order.push_back(i); stack.pop_back(); continue; }
+                    int j = succ[i][stack.back().second++];
+                    if (part[j] != parts || head[j] || seen[j]) continue;
+                    seen[j] = 1;
+                    stack.push_back({j,0});
+                }
+            }
+            for (size_t k = order.size(); k--;) {
+                if (group[order[k]] >= 0) continue;
+                vector<int> found{order[k]};
+                group[order[k]] = ++groups;
+                bool self = false;
+                for (size_t q = 0; q < found.size(); ++q) {
+                    int i = found[q];
+                    if (head[i]) continue;
+                    for (int j : pred[i]) {
+                        if (part[j] != parts) continue;
+                        self |= j == i;
+                        if (group[j] < 0) { group[j] = groups; found.push_back(j); }
+                    }
+                }
+                if (found.size() == 1 && !self) continue;
+                if (found.size() < 200) for (int i : found) ++blocks[i].depth;
+                bool any = false;
+                for (int i : found) {
+                    bool in = entry[i];
+                    for (int j : pred[i]) in |= part[j] != parts || group[j] != groups;
+                    if (in) head[i] = any = true;
+                }
+                if (!any) head[*min_element(found.begin(),found.end())] = true;
+                sort(found.begin(),found.end());
+                work.push_back(found);
+            }
+        }
     }
 
     // Look up a block. An earlier pass may have rewritten it since the
@@ -1841,7 +1904,7 @@ struct FlowPass {
                 }
             }
         }
-        if (pad && hole < 0) out.padding = slots.back().piece->w*(pad > 3 ? 12 : 4*pad);
+        if (pad && hole < 0) out.padding = slots.back().piece->w*(pad > 2 ? 10 : 4*pad);
         out.cost += out.padding;
         set<int> used;
         for (const auto &s : slots) for (const auto &b : s.tail) if (b.target >= 0) used.insert(b.target);
@@ -1849,10 +1912,10 @@ struct FlowPass {
         auto padding = [&](bool executed) {
             if (!pad) return;
             int n = pad;
-            if (executed && n > 3) {
+            if (executed && n > 2) {
                 string skip = unique('X',base);
-                out.text.push_back("\tjr "+skip);
-                for (n -= 2; n; --n) out.text.push_back(nop);
+                out.text.push_back("\tjp "+skip);       // may be too far for JR, and is faster
+                for (n -= 3; n; --n) out.text.push_back(nop);
                 out.text.push_back(skip+":");
             } else while (n--) out.text.push_back(nop);
         };
